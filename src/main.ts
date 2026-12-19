@@ -9,10 +9,10 @@ import {
 import { gpuContext } from './core/gpuContext';
 import { eventBus } from './core/eventBus';
 import { createPresetGeometry, PRESET_MODELS } from './geometry/presets';
-import { computeMeshStats, normalizeAndCenterGeometry, parseSTL } from './geometry/stlLoader';
-import { voxelizeMeshToLattice, type VoxelGridResult } from './geometry/voxelizer';
+import { GeometryWorkerClient } from './geometry/geometryWorkerClient';
+import type { VoxelGridResult } from './geometry/voxelizer';
 import { computeAerodynamicTelemetry } from './solver/fluidProperties';
-import { computeTrueMeshSurfaceArea, type AerodynamicForceReadout } from './solver/forceIntegrator';
+import type { AerodynamicForceReadout } from './solver/forceIntegrator';
 import { computeOptimalLatticeSpeed, LBM_CONSTANTS } from './solver/lbmConstants';
 import { LBMEngine } from './solver/lbmEngine';
 import { WindTunnelViewport } from './render/viewport';
@@ -98,13 +98,58 @@ async function bootstrapWindTunnelApp(): Promise<void> {
   eventBus.emit('gpu:initialized', gpuReport);
 
   const lbmEngine = new LBMEngine(gpuContext.getDevice());
+  const geometryWorker = new GeometryWorkerClient();
 
   let currentGeometry = createPresetGeometry('sphere');
   let currentModelName = PRESET_MODELS.sphere.name;
-  let currentMeshStats: MeshStats = computeMeshStats(currentGeometry, currentModelName, state.transform);
+  let currentMeshStats: MeshStats = {
+    name: currentModelName,
+    triangleCount: 0,
+    vertexCount: 0,
+    isWatertight: true,
+    openEdgeCount: 0,
+    boundingBoxSize: { x: 1, y: 1, z: 1 },
+    characteristicLength: 1.0,
+    frontalArea: Math.PI * 0.25,
+    volume: (Math.PI / 6),
+  };
+  let currentTrueSurfaceAreaM2 = Math.PI;
   let latestVoxelResult: VoxelGridResult | null = null;
   let latestForceReadout: AerodynamicForceReadout | null = null;
   let baselineSnapshot: BaselineSnapshot | null = null;
+
+  let activeGeometryJobId = 0;
+  let geometryReadyPromise: Promise<unknown> = Promise.resolve();
+  let transformDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Phase 2 throttling flags (decouples 15 Hz 3D visualizers & 12.5 Hz DOM updates from 60 FPS LBM + WebGL)
+  const VIZ_UPDATE_INTERVAL_MS = 66;
+  const HUD_UPDATE_INTERVAL_MS = 80;
+  let lastVizUpdateMs = 0;
+  let lastHudUpdateMs = 0;
+  let forceNextVizRefresh = true;
+  let forceNextHudRefresh = true;
+
+  const syncSurfaceHeatmapGather = (): void => {
+    if (state.surfaceHeatmapMode !== 'off' && latestVoxelResult) {
+      const uniqueCells = viewport.prepareSurfaceHeatmapMapping(latestVoxelResult);
+      lbmEngine.setSurfaceGatherCells(uniqueCells);
+    }
+  };
+
+  const isTransformEqual = (
+    a: WindTunnelState['transform'],
+    b: WindTunnelState['transform']
+  ): boolean =>
+    a.position.x === b.position.x &&
+    a.position.y === b.position.y &&
+    a.position.z === b.position.z &&
+    a.rotationDeg.x === b.rotationDeg.x &&
+    a.rotationDeg.y === b.rotationDeg.y &&
+    a.rotationDeg.z === b.rotationDeg.z &&
+    a.scale.x === b.scale.x &&
+    a.scale.y === b.scale.y &&
+    a.scale.z === b.scale.z;
 
   const computeLatticeViscosity = (reynolds: number, charLenM: number, dx: number, uLat: number) => {
     const lLat = Math.max(2.0, charLenM / dx);
@@ -113,12 +158,13 @@ async function bootstrapWindTunnelApp(): Promise<void> {
     return Math.max(1e-6, Math.min(0.05, (uLat * lLat) / safeRe));
   };
 
-  const runVoxelizerAndRefresh = (recomputeVoxels = true, resetFlow = false) => {
-    currentMeshStats = computeMeshStats(currentGeometry, currentModelName, state.transform);
-    const trueSurfaceAreaM2 = computeTrueMeshSurfaceArea(
-      currentGeometry,
-      viewport.getActiveWorldMatrix()
-    );
+  /**
+   * Fast O(1) path for non-geometry UI updates (wind speed, fluid, slice offset, visualization toggles).
+   * Skips mesh traversal, frontal-area rasterization, BVH construction, and 3D voxelization completely.
+   */
+  const refreshSimulationConfigOnly = (voxelVizChanged: boolean): void => {
+    if (!latestVoxelResult) return;
+
     const aero = computeAerodynamicTelemetry({
       windSpeed: state.windSpeed,
       characteristicLength: currentMeshStats.characteristicLength,
@@ -128,77 +174,32 @@ async function bootstrapWindTunnelApp(): Promise<void> {
     });
 
     const uLat = computeOptimalLatticeSpeed(state.windSpeed);
+    const nuLat = computeLatticeViscosity(
+      aero.reynoldsNumber,
+      currentMeshStats.characteristicLength,
+      latestVoxelResult.dx,
+      uLat
+    );
 
-    if (recomputeVoxels || !latestVoxelResult) {
-      const report = gpuContext.getReport();
-      const activeGridRes =
-        state.solverMode === 'high_precision'
-          ? report?.highPrecisionGrid
-          : report?.interactiveGrid;
+    lbmEngine.updateConfig({
+      uInletLattice: uLat,
+      nuLattice: nuLat,
+      groundNoSlip: state.groundPlaneEnabled,
+      sliceAxis: state.flowSliceAxis,
+      sliceFraction: state.flowSlicePos,
+      fieldMode: state.flowSliceField,
+      windSpeedMps: state.windSpeed,
+      fluid: state.fluid,
+      trueSurfaceAreaM2: currentTrueSurfaceAreaM2,
+      frontalAreaM2: currentMeshStats.frontalArea,
+      characteristicLengthM: currentMeshStats.characteristicLength,
+      boundingBoxSize: currentMeshStats.boundingBoxSize,
+      tunnel: state.tunnel,
+    });
 
-      const targetGrid = activeGridRes
-        ? { nx: activeGridRes.nx, ny: activeGridRes.ny, nz: activeGridRes.nz }
-        : { nx: 72, ny: 32, nz: 32 };
-
-      latestVoxelResult = voxelizeMeshToLattice(
-        currentGeometry,
-        viewport.getActiveWorldMatrix(),
-        state.tunnel,
-        targetGrid
-      );
-
-      const nuLat = computeLatticeViscosity(
-        aero.reynoldsNumber,
-        currentMeshStats.characteristicLength,
-        latestVoxelResult.dx,
-        uLat
-      );
-
-      lbmEngine.setVoxelGrid(
-        latestVoxelResult,
-        {
-          uInletLattice: uLat,
-          nuLattice: nuLat,
-          smagorinskyCs: LBM_CONSTANTS.DEFAULT_SMAGORINSKY_CS,
-          groundNoSlip: state.groundPlaneEnabled,
-          sliceAxis: state.flowSliceAxis,
-          sliceFraction: state.flowSlicePos,
-          fieldMode: state.flowSliceField,
-          windSpeedMps: state.windSpeed,
-          fluid: state.fluid,
-          trueSurfaceAreaM2,
-          frontalAreaM2: currentMeshStats.frontalArea,
-          characteristicLengthM: currentMeshStats.characteristicLength,
-          boundingBoxSize: currentMeshStats.boundingBoxSize,
-          tunnel: state.tunnel,
-        },
-        resetFlow
-      );
-    } else {
-      const nuLat = computeLatticeViscosity(
-        aero.reynoldsNumber,
-        currentMeshStats.characteristicLength,
-        latestVoxelResult.dx,
-        uLat
-      );
-      lbmEngine.updateConfig({
-        uInletLattice: uLat,
-        nuLattice: nuLat,
-        groundNoSlip: state.groundPlaneEnabled,
-        sliceAxis: state.flowSliceAxis,
-        sliceFraction: state.flowSlicePos,
-        fieldMode: state.flowSliceField,
-        windSpeedMps: state.windSpeed,
-        fluid: state.fluid,
-        trueSurfaceAreaM2,
-        frontalAreaM2: currentMeshStats.frontalArea,
-        characteristicLengthM: currentMeshStats.characteristicLength,
-        boundingBoxSize: currentMeshStats.boundingBoxSize,
-        tunnel: state.tunnel,
-      });
+    if (voxelVizChanged) {
+      viewport.updateVoxelVisualization(latestVoxelResult, state.voxelVizMode, state.voxelSliceZ);
     }
-
-    viewport.updateVoxelVisualization(latestVoxelResult, state.voxelVizMode, state.voxelSliceZ);
     viewport.updateFlowSlicePose(
       state.tunnel,
       state.flowSliceAxis,
@@ -227,6 +228,123 @@ async function bootstrapWindTunnelApp(): Promise<void> {
     eventBus.emit('telemetry:updated', aero);
   };
 
+  /**
+   * Async Web Worker path for heavy geometry operations (BVH, 3D sub-grid voxelization,
+   * frontal area rasterization, silhouette mask, and transformed bounds/surface area).
+   * Uses monotonic job IDs to discard superseded jobs cleanly.
+   */
+  const scheduleVoxelizerAndRefresh = async (resetFlow = false): Promise<void> => {
+    const jobId = ++activeGeometryJobId;
+
+    try {
+      await geometryReadyPromise;
+      if (jobId !== activeGeometryJobId) return;
+
+      const report = gpuContext.getReport();
+      const activeGridRes =
+        state.solverMode === 'high_precision'
+          ? report?.highPrecisionGrid
+          : report?.interactiveGrid;
+
+      const targetGrid = activeGridRes
+        ? { nx: activeGridRes.nx, ny: activeGridRes.ny, nz: activeGridRes.nz }
+        : { nx: 72, ny: 32, nz: 32 };
+
+      const worldMatrix = viewport.getActiveWorldMatrix();
+      const tunnelSnapshot = { ...state.tunnel };
+      const scaleSnapshot = { ...state.transform.scale };
+      const modelNameSnapshot = currentModelName;
+
+      const processed = await geometryWorker.processMesh({
+        name: modelNameSnapshot,
+        worldMatrix,
+        scale: scaleSnapshot,
+        tunnel: tunnelSnapshot,
+        grid: targetGrid,
+      });
+
+      if (jobId !== activeGeometryJobId) return;
+
+      currentMeshStats = processed.meshStats;
+      currentTrueSurfaceAreaM2 = processed.trueSurfaceAreaM2;
+      latestVoxelResult = processed.voxel;
+
+      viewport.setModelBVH(processed.bvh);
+      viewport.updateProjectedSilhouetteFromMask(processed.frontalMask);
+
+      const aero = computeAerodynamicTelemetry({
+        windSpeed: state.windSpeed,
+        characteristicLength: currentMeshStats.characteristicLength,
+        frontalArea: currentMeshStats.frontalArea,
+        fluid: state.fluid,
+        tunnel: state.tunnel,
+      });
+
+      const uLat = computeOptimalLatticeSpeed(state.windSpeed);
+      const nuLat = computeLatticeViscosity(
+        aero.reynoldsNumber,
+        currentMeshStats.characteristicLength,
+        latestVoxelResult.dx,
+        uLat
+      );
+
+      lbmEngine.setVoxelGrid(
+        latestVoxelResult,
+        {
+          uInletLattice: uLat,
+          nuLattice: nuLat,
+          smagorinskyCs: LBM_CONSTANTS.DEFAULT_SMAGORINSKY_CS,
+          groundNoSlip: state.groundPlaneEnabled,
+          sliceAxis: state.flowSliceAxis,
+          sliceFraction: state.flowSlicePos,
+          fieldMode: state.flowSliceField,
+          windSpeedMps: state.windSpeed,
+          fluid: state.fluid,
+          trueSurfaceAreaM2: currentTrueSurfaceAreaM2,
+          frontalAreaM2: currentMeshStats.frontalArea,
+          characteristicLengthM: currentMeshStats.characteristicLength,
+          boundingBoxSize: currentMeshStats.boundingBoxSize,
+          tunnel: state.tunnel,
+        },
+        resetFlow
+      );
+
+      syncSurfaceHeatmapGather();
+      forceNextVizRefresh = true;
+      forceNextHudRefresh = true;
+
+      viewport.updateVoxelVisualization(latestVoxelResult, state.voxelVizMode, state.voxelSliceZ);
+      viewport.updateFlowSlicePose(
+        state.tunnel,
+        state.flowSliceAxis,
+        state.flowSlicePos,
+        state.flowSliceEnabled,
+        latestVoxelResult
+      );
+
+      const voxelTel: VoxelTelemetry = {
+        nx: latestVoxelResult.nx,
+        ny: latestVoxelResult.ny,
+        nz: latestVoxelResult.nz,
+        solidCellCount: latestVoxelResult.solidCellCount,
+        boundaryCellCount: latestVoxelResult.boundaryCellCount,
+        fluidCellCount: latestVoxelResult.fluidCellCount,
+        voxelizationTimeMs: latestVoxelResult.voxelizationTimeMs,
+      };
+
+      hud.updateMeshAndTelemetry(
+        currentMeshStats,
+        aero,
+        state.solverMode,
+        voxelTel,
+        state.groundPlaneEnabled
+      );
+      eventBus.emit('telemetry:updated', aero);
+    } catch (err) {
+      console.error('Geometry processing error:', err);
+    }
+  };
+
   const controlPanel = new ControlPanelUI(controlMount, state, {
     onStateChange: (newState) => {
       const tunnelChanged =
@@ -235,9 +353,19 @@ async function bootstrapWindTunnelApp(): Promise<void> {
         newState.tunnel.height !== state.tunnel.height ||
         newState.groundPlaneEnabled !== state.groundPlaneEnabled;
 
-      const transformChanged =
-        JSON.stringify(newState.transform) !== JSON.stringify(state.transform) ||
-        newState.solverMode !== state.solverMode;
+      const solverModeChanged = newState.solverMode !== state.solverMode;
+      const transformChanged = !isTransformEqual(newState.transform, state.transform);
+      const voxelVizChanged =
+        newState.voxelVizMode !== state.voxelVizMode ||
+        newState.voxelSliceZ !== state.voxelSliceZ;
+      const phase5Changed =
+        newState.surfaceHeatmapMode !== state.surfaceHeatmapMode ||
+        newState.vortexTubesEnabled !== state.vortexTubesEnabled ||
+        newState.vortexThreshold !== state.vortexThreshold ||
+        newState.streamlinesEnabled !== state.streamlinesEnabled ||
+        newState.streamlineRakeY !== state.streamlineRakeY ||
+        newState.streamlineRakeZ !== state.streamlineRakeZ ||
+        newState.probeEnabled !== state.probeEnabled;
 
       Object.assign(state, newState);
 
@@ -249,13 +377,41 @@ async function bootstrapWindTunnelApp(): Promise<void> {
       }
 
       viewport.setWindSpeed(state.windSpeed);
-      viewport.applyTransformToMesh(state.transform);
-      state.transform = viewport.getCurrentTransform();
+      if (transformChanged || tunnelChanged) {
+        viewport.applyTransformToMesh(state.transform);
+        state.transform = viewport.getCurrentTransform();
+      }
       viewport.setSurfaceHeatmapMode(state.surfaceHeatmapMode);
       viewport.setVortexTubes(state.vortexTubesEnabled, state.vortexThreshold);
       viewport.setStreamlines(state.streamlinesEnabled, state.streamlineRakeY, state.streamlineRakeZ);
       viewport.setPointProbe(state.probeEnabled);
-      runVoxelizerAndRefresh(tunnelChanged || transformChanged, false);
+
+      if (phase5Changed) {
+        if (state.surfaceHeatmapMode !== 'off') {
+          syncSurfaceHeatmapGather();
+        }
+        forceNextVizRefresh = true;
+      }
+      forceNextHudRefresh = true;
+
+      if (tunnelChanged || solverModeChanged) {
+        if (transformDebounceTimer) {
+          clearTimeout(transformDebounceTimer);
+          transformDebounceTimer = null;
+        }
+        void scheduleVoxelizerAndRefresh(false);
+      } else if (transformChanged) {
+        // Debounce rapid scale/rotation slider inputs so viewport transforms stay 60 FPS
+        if (transformDebounceTimer) {
+          clearTimeout(transformDebounceTimer);
+        }
+        transformDebounceTimer = setTimeout(() => {
+          transformDebounceTimer = null;
+          void scheduleVoxelizerAndRefresh(false);
+        }, 140);
+      } else {
+        refreshSimulationConfigOnly(voxelVizChanged);
+      }
     },
     onResetFlow: () => {
       lbmEngine.resetFlow();
@@ -413,6 +569,10 @@ async function bootstrapWindTunnelApp(): Promise<void> {
 
   const presetSelector = new PresetSelectorUI(presetMount, {
     onSelectPreset: (presetId: PresetModelId) => {
+      if (transformDebounceTimer) {
+        clearTimeout(transformDebounceTimer);
+        transformDebounceTimer = null;
+      }
       state.activePreset = presetId;
       const meta = PRESET_MODELS[presetId];
       currentModelName = meta.name;
@@ -430,17 +590,33 @@ async function bootstrapWindTunnelApp(): Promise<void> {
         viewport.rebuildTunnelEnclosure(state.tunnel, state.groundPlaneEnabled);
       }
 
+      viewport.setModelBVH(null);
       viewport.setModelGeometry(currentGeometry, state.transform);
       state.transform = viewport.getCurrentTransform();
       controlPanel.syncTransformInputs(state.transform);
-      runVoxelizerAndRefresh(true, true);
+
+      geometryReadyPromise = geometryWorker.setActiveGeometry(currentGeometry);
+      void scheduleVoxelizerAndRefresh(true);
     },
 
     onUploadSTL: async (file: File) => {
+      if (transformDebounceTimer) {
+        clearTimeout(transformDebounceTimer);
+        transformDebounceTimer = null;
+      }
+      // Invalidate any in-flight voxelization job from the previous model
+      const uploadToken = ++activeGeometryJobId;
       try {
         const buffer = await file.arrayBuffer();
-        const rawGeom = parseSTL(buffer);
-        const { geometry, autoScaledFromMm } = normalizeAndCenterGeometry(rawGeom);
+        if (uploadToken !== activeGeometryJobId) return;
+        const parsePromise = geometryWorker.parseSTLBuffer(buffer);
+        geometryReadyPromise = parsePromise;
+        const { geometry, autoScaledFromMm } = await parsePromise;
+
+        if (uploadToken !== activeGeometryJobId) {
+          geometry.dispose();
+          return;
+        }
 
         state.activePreset = 'uploaded_stl';
         currentGeometry = geometry;
@@ -452,21 +628,30 @@ async function bootstrapWindTunnelApp(): Promise<void> {
           scale: { x: 1, y: 1, z: 1 },
         };
 
+        viewport.setModelBVH(null);
         viewport.setModelGeometry(currentGeometry, state.transform);
         state.transform = viewport.getCurrentTransform();
         controlPanel.syncTransformInputs(state.transform);
-        runVoxelizerAndRefresh(true, true);
+        void scheduleVoxelizerAndRefresh(true);
       } catch (err) {
         alert(`Failed to load STL file: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
   });
 
-  // Listen to interactive 3D gizmo drags from the viewport
+  // Interactive 3D gizmo drags: preview updates sidebar at 60 FPS; commit runs worker voxelization on release
+  viewport.setOnTransformPreview((newTransform) => {
+    state.transform = newTransform;
+    controlPanel.syncTransformInputs(newTransform);
+  });
   viewport.setOnTransformChange((newTransform) => {
     state.transform = newTransform;
     controlPanel.syncTransformInputs(newTransform);
-    runVoxelizerAndRefresh(true, false);
+    if (transformDebounceTimer) {
+      clearTimeout(transformDebounceTimer);
+      transformDebounceTimer = null;
+    }
+    void scheduleVoxelizerAndRefresh(false);
   });
 
   // Keyboard shortcuts for gizmo modes (W = translate, E = rotate, R = scale)
@@ -481,28 +666,49 @@ async function bootstrapWindTunnelApp(): Promise<void> {
     }
   });
 
-  // Load initial Calibration Sphere specimen & voxelize
+  // Load initial Calibration Sphere specimen & voxelize off the main thread
   presetSelector.setActive('sphere');
   viewport.setModelGeometry(currentGeometry, state.transform);
-  runVoxelizerAndRefresh(true, true);
+  geometryReadyPromise = geometryWorker.setActiveGeometry(currentGeometry);
+  void scheduleVoxelizerAndRefresh(true);
 
   // Start real-time 60 FPS WebGPU LBM simulation & slice update loop
   const substepsPerFrame = gpuContext.getDevice() ? 4 : 1;
   const tickSolverLoop = async () => {
     if (!state.solverPaused && latestVoxelResult) {
       const t0 = performance.now();
-      const needMacro =
-        state.surfaceHeatmapMode !== 'off' ||
-        state.vortexTubesEnabled ||
-        state.streamlinesEnabled ||
-        state.probeEnabled;
+      const wantSurface = state.surfaceHeatmapMode !== 'off';
+      const wantVortex = state.vortexTubesEnabled;
+      const wantFullMacro = state.streamlinesEnabled || state.probeEnabled;
+      const anyViz = wantSurface || wantVortex || wantFullMacro;
+      const shouldRefreshViz =
+        anyViz && (forceNextVizRefresh || t0 - lastVizUpdateMs >= VIZ_UPDATE_INTERVAL_MS);
 
-      const sliceOut = await lbmEngine.stepAndExtractSlice(substepsPerFrame, needMacro);
-      const dtSec = Math.max(1e-4, (performance.now() - t0) / 1000);
+      const sliceOut = await lbmEngine.stepAndExtractSlice(substepsPerFrame, {
+        readMacroField: shouldRefreshViz && wantFullMacro,
+        extractSurfaceGather: shouldRefreshViz && wantSurface,
+        extractVortexCores: shouldRefreshViz && wantVortex,
+        vortexThreshold: state.vortexThreshold,
+      });
+
+      const tNow = performance.now();
+      const dtSec = Math.max(1e-4, (tNow - t0) / 1000);
       if (sliceOut) {
         viewport.updateFlowSlicePixels(sliceOut.width, sliceOut.height, sliceOut.rgba);
+
+        if (shouldRefreshViz) {
+          forceNextVizRefresh = false;
+          lastVizUpdateMs = tNow;
+        }
+
+        const uLat = computeOptimalLatticeSpeed(state.windSpeed);
+        if (sliceOut.surfaceGatherData) {
+          viewport.updateSurfaceHeatmapFromGathered(sliceOut.surfaceGatherData, uLat);
+        }
+        if (sliceOut.vortexData) {
+          viewport.updateVortexCoresFromGPU(latestVoxelResult, sliceOut.vortexData);
+        }
         if (sliceOut.macroField) {
-          const uLat = computeOptimalLatticeSpeed(state.windSpeed);
           viewport.updateMacroVisualizations({
             voxel: latestVoxelResult,
             ux: sliceOut.macroField.ux,
@@ -514,66 +720,79 @@ async function bootstrapWindTunnelApp(): Promise<void> {
             fluid: state.fluid,
             rakeY: state.streamlineRakeY,
             rakeZ: state.streamlineRakeZ,
+            skipSurfaceHeatmap: Boolean(sliceOut.surfaceGatherData),
+            skipVortexIso: Boolean(sliceOut.vortexData),
           });
         }
-        const totalCells = latestVoxelResult.nx * latestVoxelResult.ny * latestVoxelResult.nz;
-        const mlups = (totalCells * substepsPerFrame) / (dtSec * 1e6);
-        hud.updateSolverSteps(sliceOut.stepCount, mlups, sliceOut.forceReadout);
-        convergenceChart.updatePlot(sliceOut.forceReadout);
 
         if (sliceOut.forceReadout) {
           latestForceReadout = sliceOut.forceReadout;
-          const frc = sliceOut.forceReadout;
-          const aero = computeAerodynamicTelemetry({
-            windSpeed: state.windSpeed,
-            characteristicLength: currentMeshStats.characteristicLength,
-            frontalArea: currentMeshStats.frontalArea,
-            fluid: state.fluid,
-            tunnel: state.tunnel,
-          });
+        }
 
-          // 1. Rocket Aerodynamic Stability Analysis
-          const xcgWorld = state.transform.position.x + state.rocketXcgOffset;
-          const stabReport = computeRocketStability(
-            frc.centerOfPressureX,
-            xcgWorld,
-            currentMeshStats.characteristicLength
-          );
-          controlPanel.setRocketStability(stabReport);
-          viewport.updateRocketStabilityMarker({
-            visible: state.rocketStabilityEnabled,
-            xcp: stabReport.xcpMeters,
-            xcg: stabReport.xcgMeters,
-            diameter: currentMeshStats.characteristicLength,
-          });
+        const shouldRefreshHud =
+          forceNextHudRefresh || tNow - lastHudUpdateMs >= HUD_UPDATE_INTERVAL_MS;
+        if (shouldRefreshHud) {
+          forceNextHudRefresh = false;
+          lastHudUpdateMs = tNow;
 
-          // 2. Building Roof Suction & Storm Ratings
-          const stormReport = computeBuildingStormReport(
-            frc.liftForceNewtons,
-            state.windSpeed,
-            state.fluid.density
-          );
-          controlPanel.setBuildingStormReport(stormReport);
+          const totalCells = latestVoxelResult.nx * latestVoxelResult.ny * latestVoxelResult.nz;
+          const mlups = (totalCells * substepsPerFrame) / (dtSec * 1e6);
+          hud.updateSolverSteps(sliceOut.stepCount, mlups, sliceOut.forceReadout);
+          convergenceChart.updatePlot(sliceOut.forceReadout);
 
-          // 3. A/B Comparison Live Update
-          if (baselineSnapshot) {
-            const liveSnapshot: BaselineSnapshot = {
-              id: 'run_b_live',
-              label: `Run B (${currentModelName})`,
-              timestamp: new Date().toISOString(),
-              specimenName: currentModelName,
-              windSpeedMps: state.windSpeed,
-              frontalAreaM2: currentMeshStats.frontalArea,
-              reynolds: aero.reynoldsNumber,
-              cd: frc.meanCd,
-              cl: frc.meanCl,
-              cm: frc.pitchingMomentCm,
-              dragForceN: frc.dragForceNewtons,
-              liftForceN: frc.liftForceNewtons,
-              centerOfPressureX: frc.centerOfPressureX,
-            };
-            const delta = computeABComparison(baselineSnapshot, liveSnapshot);
-            controlPanel.setABComparison(delta);
+          if (sliceOut.forceReadout) {
+            const frc = sliceOut.forceReadout;
+            const aero = computeAerodynamicTelemetry({
+              windSpeed: state.windSpeed,
+              characteristicLength: currentMeshStats.characteristicLength,
+              frontalArea: currentMeshStats.frontalArea,
+              fluid: state.fluid,
+              tunnel: state.tunnel,
+            });
+
+            // 1. Rocket Aerodynamic Stability Analysis
+            const xcgWorld = state.transform.position.x + state.rocketXcgOffset;
+            const stabReport = computeRocketStability(
+              frc.centerOfPressureX,
+              xcgWorld,
+              currentMeshStats.characteristicLength
+            );
+            controlPanel.setRocketStability(stabReport);
+            viewport.updateRocketStabilityMarker({
+              visible: state.rocketStabilityEnabled,
+              xcp: stabReport.xcpMeters,
+              xcg: stabReport.xcgMeters,
+              diameter: currentMeshStats.characteristicLength,
+            });
+
+            // 2. Building Roof Suction & Storm Ratings
+            const stormReport = computeBuildingStormReport(
+              frc.liftForceNewtons,
+              state.windSpeed,
+              state.fluid.density
+            );
+            controlPanel.setBuildingStormReport(stormReport);
+
+            // 3. A/B Comparison Live Update
+            if (baselineSnapshot) {
+              const liveSnapshot: BaselineSnapshot = {
+                id: 'run_b_live',
+                label: `Run B (${currentModelName})`,
+                timestamp: new Date().toISOString(),
+                specimenName: currentModelName,
+                windSpeedMps: state.windSpeed,
+                frontalAreaM2: currentMeshStats.frontalArea,
+                reynolds: aero.reynoldsNumber,
+                cd: frc.meanCd,
+                cl: frc.meanCl,
+                cm: frc.pitchingMomentCm,
+                dragForceN: frc.dragForceNewtons,
+                liftForceN: frc.liftForceNewtons,
+                centerOfPressureX: frc.centerOfPressureX,
+              };
+              const delta = computeABComparison(baselineSnapshot, liveSnapshot);
+              controlPanel.setABComparison(delta);
+            }
           }
         }
       }

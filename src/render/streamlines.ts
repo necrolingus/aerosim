@@ -89,6 +89,10 @@ export class StreamlineRenderer {
   private scene: THREE.Scene;
   private group: THREE.Group;
   private rakeMesh: THREE.Group;
+  private rakeBarMesh: THREE.Mesh | null = null;
+  private rakeNozzlesMesh: THREE.InstancedMesh | null = null;
+  private lastRakeKey = '';
+  private rakeDummy = new THREE.Object3D();
   private linesMesh: THREE.LineSegments | null = null;
   private particlesMesh: THREE.Points | null = null;
 
@@ -107,8 +111,10 @@ export class StreamlineRenderer {
   private particleProgress: Float32Array; // 0..1 along each line
   private particleSpeeds: Float32Array;
 
-  // Cached streamline polyline vertices for particle interpolation
+  // Pre-allocated streamline polyline buffers for zero-GC particle interpolation
   private cachedLines: Float32Array[] = [];
+  private cachedLinePointCounts: Int32Array;
+  private activeLineCount = 0;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -122,6 +128,10 @@ export class StreamlineRenderer {
     const totalSegs = this.maxStreamlines * (this.maxPointsPerLine - 1) * 2;
     this.linePositions = new Float32Array(totalSegs * 3);
     this.lineColors = new Float32Array(totalSegs * 3);
+    this.cachedLinePointCounts = new Int32Array(this.maxStreamlines);
+    for (let i = 0; i < this.maxStreamlines; i++) {
+      this.cachedLines.push(new Float32Array((this.maxPointsPerLine + 1) * 3));
+    }
 
     const numParticles = this.maxStreamlines * 6;
     this.particlePositions = new Float32Array(numParticles * 3);
@@ -190,34 +200,45 @@ export class StreamlineRenderer {
   }
 
   /**
-   * Rebuilds the visual 3D smoke rake wand in the tunnel.
+   * Updates the visual 3D smoke rake wand in the tunnel, reusing geometries/materials
+   * and skipping redundant work when the rake pose hasn't changed.
    */
   private updateRakeWand(xPos: number, centerY: number, centerZ: number, spanZ: number): void {
-    while (this.rakeMesh.children.length > 0) {
-      this.rakeMesh.remove(this.rakeMesh.children[0]);
+    const key = `${xPos.toFixed(4)}|${centerY.toFixed(4)}|${centerZ.toFixed(4)}|${spanZ.toFixed(4)}`;
+    if (key === this.lastRakeKey && this.rakeBarMesh && this.rakeNozzlesMesh) {
+      return;
+    }
+    this.lastRakeKey = key;
+
+    const nozzleCount = 12;
+    if (!this.rakeBarMesh || !this.rakeNozzlesMesh) {
+      const barGeom = new THREE.CylinderGeometry(0.012, 0.012, 1.0, 8);
+      const barMat = new THREE.MeshStandardMaterial({
+        color: 0x94a3b8,
+        metalness: 0.85,
+        roughness: 0.2,
+      });
+      this.rakeBarMesh = new THREE.Mesh(barGeom, barMat);
+      this.rakeBarMesh.rotation.x = Math.PI / 2;
+      this.rakeMesh.add(this.rakeBarMesh);
+
+      const nozzleGeom = new THREE.SphereGeometry(0.018, 6, 6);
+      const nozzleMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+      this.rakeNozzlesMesh = new THREE.InstancedMesh(nozzleGeom, nozzleMat, nozzleCount);
+      this.rakeMesh.add(this.rakeNozzlesMesh);
     }
 
-    const barGeom = new THREE.CylinderGeometry(0.012, 0.012, spanZ, 8);
-    const barMat = new THREE.MeshStandardMaterial({
-      color: 0x94a3b8,
-      metalness: 0.85,
-      roughness: 0.2,
-    });
-    const bar = new THREE.Mesh(barGeom, barMat);
-    bar.rotation.x = Math.PI / 2;
-    bar.position.set(xPos, centerY, centerZ);
-    this.rakeMesh.add(bar);
+    this.rakeBarMesh.position.set(xPos, centerY, centerZ);
+    this.rakeBarMesh.scale.set(1, spanZ, 1);
 
-    // Emitter nozzle dots
-    const nozzleGeom = new THREE.SphereGeometry(0.018, 6, 6);
-    const nozzleMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
-    const count = 12;
-    for (let i = 0; i < count; i++) {
-      const frac = (i / (count - 1) - 0.5) * spanZ;
-      const nozzle = new THREE.Mesh(nozzleGeom, nozzleMat);
-      nozzle.position.set(xPos + 0.01, centerY, centerZ + frac);
-      this.rakeMesh.add(nozzle);
+    for (let i = 0; i < nozzleCount; i++) {
+      const frac = (i / (nozzleCount - 1) - 0.5) * spanZ;
+      this.rakeDummy.position.set(xPos + 0.01, centerY, centerZ + frac);
+      this.rakeDummy.scale.set(1, 1, 1);
+      this.rakeDummy.updateMatrix();
+      this.rakeNozzlesMesh.setMatrixAt(i, this.rakeDummy.matrix);
     }
+    this.rakeNozzlesMesh.instanceMatrix.needsUpdate = true;
   }
 
   /**
@@ -245,8 +266,8 @@ export class StreamlineRenderer {
     const nRows = 4;
     const nCols = 8;
     let lineCount = 0;
+    let validLines = 0;
     let segVertexIdx = 0;
-    this.cachedLines = [];
 
     const vLocal = { x: 0, y: 0, z: 0 };
     const rgb: [number, number, number] = [0, 0, 0];
@@ -264,7 +285,11 @@ export class StreamlineRenderer {
         let curY = seedY;
         let curZ = seedZ;
 
-        const linePoints: number[] = [curX, curY, curZ];
+        const lineBuf = this.cachedLines[validLines];
+        let ptCount = 1;
+        lineBuf[0] = curX;
+        lineBuf[1] = curY;
+        lineBuf[2] = curZ;
 
         for (let step = 0; step < this.maxPointsPerLine; step++) {
           // Convert world position to continuous cell coordinates
@@ -348,11 +373,16 @@ export class StreamlineRenderer {
           curY = nextY;
           curZ = nextZ;
 
-          linePoints.push(curX, curY, curZ);
+          const pOff = ptCount * 3;
+          lineBuf[pOff] = curX;
+          lineBuf[pOff + 1] = curY;
+          lineBuf[pOff + 2] = curZ;
+          ptCount++;
         }
 
-        if (linePoints.length >= 6) {
-          this.cachedLines.push(new Float32Array(linePoints));
+        if (ptCount >= 2) {
+          this.cachedLinePointCounts[validLines] = ptCount;
+          validLines++;
         }
 
         lineCount++;
@@ -360,6 +390,8 @@ export class StreamlineRenderer {
       }
       if (lineCount >= this.maxStreamlines) break;
     }
+
+    this.activeLineCount = validLines;
 
     const posAttr = this.linesMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
     const colAttr = this.linesMesh.geometry.getAttribute('color') as THREE.BufferAttribute;
@@ -372,10 +404,10 @@ export class StreamlineRenderer {
    * Advances animated smoke particles along the streamline paths.
    */
   public animateParticles(dtSec: number): void {
-    if (!this.enabled || !this.particlesMesh || this.cachedLines.length === 0) return;
+    if (!this.enabled || !this.particlesMesh || this.activeLineCount === 0) return;
 
     const numParticles = this.particleProgress.length;
-    const numLines = this.cachedLines.length;
+    const numLines = this.activeLineCount;
     const particlesPerLine = Math.floor(numParticles / numLines);
 
     const rgb: [number, number, number] = [0, 0, 0];
@@ -383,7 +415,7 @@ export class StreamlineRenderer {
     for (let i = 0; i < numParticles; i++) {
       const lineIdx = Math.floor(i / Math.max(1, particlesPerLine)) % numLines;
       const line = this.cachedLines[lineIdx];
-      const ptCount = line.length / 3;
+      const ptCount = this.cachedLinePointCounts[lineIdx];
 
       if (ptCount < 2) continue;
 
@@ -438,6 +470,18 @@ export class StreamlineRenderer {
       this.particlesMesh.geometry.dispose();
       (this.particlesMesh.material as THREE.Material).dispose();
       this.particlesMesh = null;
+    }
+    if (this.rakeBarMesh) {
+      this.rakeMesh.remove(this.rakeBarMesh);
+      this.rakeBarMesh.geometry.dispose();
+      (this.rakeBarMesh.material as THREE.Material).dispose();
+      this.rakeBarMesh = null;
+    }
+    if (this.rakeNozzlesMesh) {
+      this.rakeMesh.remove(this.rakeNozzlesMesh);
+      this.rakeNozzlesMesh.geometry.dispose();
+      (this.rakeNozzlesMesh.material as THREE.Material).dispose();
+      this.rakeNozzlesMesh = null;
     }
     this.scene.remove(this.group);
   }

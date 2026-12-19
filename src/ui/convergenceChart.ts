@@ -8,6 +8,8 @@ export interface ConvergenceChartCallbacks {
 export class ConvergenceChartUI {
   private container: HTMLElement;
   private canvas: HTMLCanvasElement | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  private badgeEl: HTMLElement | null = null;
   private callbacks: ConvergenceChartCallbacks;
   private isRunningBenchmarks = false;
 
@@ -38,6 +40,8 @@ export class ConvergenceChartUI {
     `;
 
     this.canvas = this.container.querySelector<HTMLCanvasElement>('#convergence-canvas');
+    this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+    this.badgeEl = this.container.querySelector<HTMLElement>('#conv-badge');
     const btn = this.container.querySelector<HTMLButtonElement>('#btn-run-benchmarks');
     btn?.addEventListener('click', () => {
       if (this.isRunningBenchmarks) return;
@@ -116,20 +120,18 @@ export class ConvergenceChartUI {
   }
 
   public updatePlot(readout: AerodynamicForceReadout): void {
-    const badge = this.container.querySelector<HTMLElement>('#conv-badge');
-    if (badge) {
+    if (this.badgeEl) {
       if (readout.isConverged) {
-        badge.className = 'badge-ok';
-        badge.textContent = `STABLE (${readout.stabilityPercent.toFixed(0)}% · ±${readout.stdCd.toFixed(3)})`;
+        this.badgeEl.className = 'badge-ok';
+        this.badgeEl.textContent = `STABLE (${readout.stabilityPercent.toFixed(0)}% · ±${readout.stdCd.toFixed(3)})`;
       } else {
-        badge.className = 'badge-warn';
-        badge.textContent = `CONVERGING (${readout.stabilityPercent.toFixed(0)}%)`;
+        this.badgeEl.className = 'badge-warn';
+        this.badgeEl.textContent = `CONVERGING (${readout.stabilityPercent.toFixed(0)}%)`;
       }
     }
 
-    if (!this.canvas) return;
-    const ctx = this.canvas.getContext('2d');
-    if (!ctx) return;
+    if (!this.canvas || !this.ctx) return;
+    const ctx = this.ctx;
 
     const w = this.canvas.width;
     const h = this.canvas.height;

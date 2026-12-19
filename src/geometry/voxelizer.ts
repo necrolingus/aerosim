@@ -80,16 +80,16 @@ export function computeSubGridLinkFraction(
 }
 
 /**
- * Voxelizes a THREE.BufferGeometry into the 3D wind tunnel lattice and computes exact
+ * Voxelizes a pre-built world-space MeshBVH into the 3D wind tunnel lattice and computes exact
  * sub-grid curved-wall distances q in (0, 1] along all 18 non-zero D3Q19 lattice links.
  */
-export function voxelizeMeshToLattice(
-  geometry: THREE.BufferGeometry,
-  worldMatrix: THREE.Matrix4 | undefined,
+export function voxelizeFromBVH(
+  bvh: MeshBVH,
   tunnel: TunnelDimensions,
-  grid: Pick<GridResolution, 'nx' | 'ny' | 'nz'>
+  grid: Pick<GridResolution, 'nx' | 'ny' | 'nz'>,
+  startTimeMs?: number
 ): VoxelGridResult {
-  const t0 = performance.now();
+  const t0 = startTimeMs ?? performance.now();
 
   const { nx, ny, nz } = grid;
   const totalCells = nx * ny * nz;
@@ -107,8 +107,6 @@ export function voxelizeMeshToLattice(
   const originX = -nx * h * 0.5;
   const originY = -ny * h * 0.5;
   const originZ = -nz * h * 0.5;
-
-  const bvh = new MeshBVH(geometry, worldMatrix);
 
   const cellFlags = new Uint8Array(totalCells); // Initialized to CELL_FLUID (0)
 
@@ -278,4 +276,19 @@ export function voxelizeMeshToLattice(
     fluidCellCount,
     voxelizationTimeMs,
   };
+}
+
+/**
+ * Voxelizes a THREE.BufferGeometry into the 3D wind tunnel lattice and computes exact
+ * sub-grid curved-wall distances q in (0, 1] along all 18 non-zero D3Q19 lattice links.
+ */
+export function voxelizeMeshToLattice(
+  geometry: THREE.BufferGeometry,
+  worldMatrix: THREE.Matrix4 | undefined,
+  tunnel: TunnelDimensions,
+  grid: Pick<GridResolution, 'nx' | 'ny' | 'nz'>
+): VoxelGridResult {
+  const t0 = performance.now();
+  const bvh = new MeshBVH(geometry, worldMatrix);
+  return voxelizeFromBVH(bvh, tunnel, grid, t0);
 }

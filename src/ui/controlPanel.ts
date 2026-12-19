@@ -25,6 +25,18 @@ export class ControlPanelUI {
   private rocketStability: RocketStabilityReport | null = null;
   private buildingStormReport: BuildingStormReport | null = null;
 
+  // Cached live DOM nodes (populated after each render)
+  private abBoxEl: HTMLElement | null = null;
+  private abClearBtn: HTMLButtonElement | null = null;
+  private stabBoxEl: HTMLElement | null = null;
+  private stabBadgeEl: HTMLElement | null = null;
+  private stormTbodyEl: HTMLElement | null = null;
+  private rotXInput: HTMLInputElement | null = null;
+  private rotYInput: HTMLInputElement | null = null;
+  private rotZInput: HTMLInputElement | null = null;
+  private scaleNumInput: HTMLInputElement | null = null;
+  private scaleSliderInput: HTMLInputElement | null = null;
+
   constructor(container: HTMLElement, initialState: WindTunnelState, callbacks: ControlPanelCallbacks) {
     this.container = container;
     this.state = structuredClone(initialState);
@@ -34,14 +46,12 @@ export class ControlPanelUI {
 
   public setABComparison(delta: ABComparisonDelta | null): void {
     this.abComparison = delta;
-    const box = this.container.querySelector('#ab-comparison-content');
-    const clearBtn = this.container.querySelector<HTMLButtonElement>('#btn-clear-baseline');
-    if (clearBtn) {
-      clearBtn.classList.toggle('hidden', !delta);
+    if (this.abClearBtn) {
+      this.abClearBtn.classList.toggle('hidden', !delta);
     }
-    if (box) {
+    if (this.abBoxEl) {
       if (delta) {
-        box.innerHTML = `
+        this.abBoxEl.innerHTML = `
           <div class="card-inner-box">
             <div class="stat-row">
               <span class="stat-label">Run A (Baseline):</span>
@@ -62,7 +72,7 @@ export class ControlPanelUI {
           </div>
         `;
       } else {
-        box.innerHTML = `
+        this.abBoxEl.innerHTML = `
           <p class="stat-description">
             Click <strong>Capture Run A</strong> to freeze reference forces, then modify shape, scale, or orientation to measure live aerodynamic deltas.
           </p>
@@ -73,9 +83,9 @@ export class ControlPanelUI {
 
   public setRocketStability(report: RocketStabilityReport | null): void {
     this.rocketStability = report;
-    const stabBox = this.container.querySelector('#stability-stats-container');
-    if (stabBox && report) {
-      stabBox.innerHTML = `
+    if (!report || this.state.domainWorkflowMode !== 'freestream') return;
+    if (this.stabBoxEl) {
+      this.stabBoxEl.innerHTML = `
         <div class="stat-row">
           <span class="stat-label">Center of Pressure (X<sub>cp</sub>):</span>
           <strong class="stat-value">${report.xcpMeters.toFixed(2)} m</strong>
@@ -91,18 +101,17 @@ export class ControlPanelUI {
         </div>
       `;
     }
-    const badge = this.container.querySelector('#rocket-stab-badge');
-    if (badge && report) {
-      badge.className = report.isStable ? 'badge-ok' : 'badge-warn';
-      badge.textContent = report.isStable ? '✓ Stable' : '⚠ Unstable';
+    if (this.stabBadgeEl) {
+      this.stabBadgeEl.className = report.isStable ? 'badge-ok' : 'badge-warn';
+      this.stabBadgeEl.textContent = report.isStable ? '✓ Stable' : '⚠ Unstable';
     }
   }
 
   public setBuildingStormReport(report: BuildingStormReport | null): void {
     this.buildingStormReport = report;
-    const tableBody = this.container.querySelector('#storm-ratings-tbody');
-    if (tableBody && report) {
-      tableBody.innerHTML = report.ratings.slice(1, 5).map((r) => `
+    if (!report || this.state.domainWorkflowMode !== 'ground_atmospheric') return;
+    if (this.stormTbodyEl) {
+      this.stormTbodyEl.innerHTML = report.ratings.slice(1, 5).map((r) => `
         <tr>
           <td>${r.ratingName.split('(')[0]}</td>
           <td class="col-right text-muted">${r.stormWindKmh.toFixed(0)} km/h</td>
@@ -116,16 +125,16 @@ export class ControlPanelUI {
 
   public syncTransformInputs(transform: WindTunnelState['transform']): void {
     this.state.transform = structuredClone(transform);
-    const setVal = (id: string, val: number) => {
-      const el = this.container.querySelector<HTMLInputElement>(`#${id}`);
+    const setVal = (el: HTMLInputElement | null, val: number) => {
       if (el && document.activeElement !== el) {
         el.value = String(val);
       }
     };
-    setVal('rot-x', transform.rotationDeg.x);
-    setVal('rot-y', transform.rotationDeg.y);
-    setVal('rot-z', transform.rotationDeg.z);
-    setVal('scale-uniform', transform.scale.x);
+    setVal(this.rotXInput, transform.rotationDeg.x);
+    setVal(this.rotYInput, transform.rotationDeg.y);
+    setVal(this.rotZInput, transform.rotationDeg.z);
+    setVal(this.scaleNumInput, transform.scale.x);
+    setVal(this.scaleSliderInput, transform.scale.x);
   }
 
   public syncGroundPlaneToggle(enabled: boolean): void {
@@ -494,6 +503,17 @@ export class ControlPanelUI {
         </div>
       </div>
     `;
+
+    this.abBoxEl = this.container.querySelector('#ab-comparison-content');
+    this.abClearBtn = this.container.querySelector<HTMLButtonElement>('#btn-clear-baseline');
+    this.stabBoxEl = this.container.querySelector('#stability-stats-container');
+    this.stabBadgeEl = this.container.querySelector('#rocket-stab-badge');
+    this.stormTbodyEl = this.container.querySelector('#storm-ratings-tbody');
+    this.rotXInput = this.container.querySelector<HTMLInputElement>('#rot-x');
+    this.rotYInput = this.container.querySelector<HTMLInputElement>('#rot-y');
+    this.rotZInput = this.container.querySelector<HTMLInputElement>('#rot-z');
+    this.scaleNumInput = this.container.querySelector<HTMLInputElement>('#scale-uniform');
+    this.scaleSliderInput = this.container.querySelector<HTMLInputElement>('#scale-slider');
 
     this.bindEvents();
   }

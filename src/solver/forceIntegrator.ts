@@ -349,19 +349,21 @@ export class ForceConvergenceTracker {
       this.samples.shift();
     }
 
-    const recent = this.samples.slice(-this.windowSize);
-    const n = recent.length;
+    const total = this.samples.length;
+    const startIdx = Math.max(0, total - this.windowSize);
+    const n = total - startIdx;
 
     let sumCd = 0;
     let sumCl = 0;
     let sumCm = 0;
     let sumXcp = 0;
 
-    for (let i = 0; i < n; i++) {
-      sumCd += recent[i].cd;
-      sumCl += recent[i].cl;
-      sumCm += recent[i].cm;
-      sumXcp += recent[i].xcp;
+    for (let i = startIdx; i < total; i++) {
+      const s = this.samples[i];
+      sumCd += s.cd;
+      sumCl += s.cl;
+      sumCm += s.cm;
+      sumXcp += s.xcp;
     }
 
     const meanCd = sumCd / n;
@@ -370,8 +372,8 @@ export class ForceConvergenceTracker {
     const meanXcp = sumXcp / n;
 
     let varCd = 0;
-    for (let i = 0; i < n; i++) {
-      const diff = recent[i].cd - meanCd;
+    for (let i = startIdx; i < total; i++) {
+      const diff = this.samples[i].cd - meanCd;
       varCd += diff * diff;
     }
     const stdCd = Math.sqrt(varCd / Math.max(1, n));

@@ -17,6 +17,16 @@ export class TelemetryHudUI {
   private solverMode: SolverMode = 'interactive';
   private groundPlaneEnabled = false;
 
+  // Cached live telemetry DOM nodes (avoids 8 querySelector lookups per tick)
+  private stepEl: HTMLElement | null = null;
+  private mlupsEl: HTMLElement | null = null;
+  private cdEl: HTMLElement | null = null;
+  private cdSubEl: HTMLElement | null = null;
+  private clEl: HTMLElement | null = null;
+  private clSubEl: HTMLElement | null = null;
+  private dragForceEl: HTMLElement | null = null;
+  private dragSubEl: HTMLElement | null = null;
+
   constructor(container: HTMLElement) {
     this.container = container;
     this.render();
@@ -51,40 +61,31 @@ export class TelemetryHudUI {
     mlups: number,
     forceReadout?: AerodynamicForceReadout
   ): void {
-    const stepEl = this.container.querySelector('#hud-solver-steps');
-    const mlupsEl = this.container.querySelector('#hud-solver-mlups');
-    if (stepEl) stepEl.textContent = `${stepCount.toLocaleString()} steps`;
-    if (mlupsEl) mlupsEl.textContent = `${mlups.toFixed(1)} MLUPS`;
+    if (this.stepEl) this.stepEl.textContent = `${stepCount.toLocaleString()} steps`;
+    if (this.mlupsEl) this.mlupsEl.textContent = `${mlups.toFixed(1)} MLUPS`;
 
     if (forceReadout) {
       this.forceReadout = forceReadout;
-      const cdEl = this.container.querySelector('#hud-cd-value');
-      const cdSubEl = this.container.querySelector('#hud-cd-sub');
-      const clEl = this.container.querySelector('#hud-cl-value');
-      const clSubEl = this.container.querySelector('#hud-cl-sub');
-      const dragForceEl = this.container.querySelector('#hud-drag-force');
-      const dragSubEl = this.container.querySelector('#hud-drag-sub');
-
-      if (cdEl) cdEl.innerHTML = `${forceReadout.meanCd.toFixed(3)} <small>±${forceReadout.stdCd.toFixed(3)}</small>`;
-      if (cdSubEl) {
-        cdSubEl.textContent = forceReadout.isConverged
+      if (this.cdEl) this.cdEl.innerHTML = `${forceReadout.meanCd.toFixed(3)} <small>±${forceReadout.stdCd.toFixed(3)}</small>`;
+      if (this.cdSubEl) {
+        this.cdSubEl.textContent = forceReadout.isConverged
           ? `STABLE (${forceReadout.stabilityPercent.toFixed(0)}% · ±${forceReadout.stdCd.toFixed(3)})`
           : `CONVERGING (${forceReadout.stabilityPercent.toFixed(0)}% stable)`;
       }
-      if (clEl) {
+      if (this.clEl) {
         const sign = forceReadout.meanCl >= 0 ? '+' : '';
-        clEl.innerHTML = `${sign}${forceReadout.meanCl.toFixed(3)} <small>C<sub>m</sub> ${forceReadout.pitchingMomentCm.toFixed(2)}</small>`;
+        this.clEl.innerHTML = `${sign}${forceReadout.meanCl.toFixed(3)} <small>C<sub>m</sub> ${forceReadout.pitchingMomentCm.toFixed(2)}</small>`;
       }
-      if (clSubEl) {
+      if (this.clSubEl) {
         const liftSign = forceReadout.liftForceNewtons >= 0 ? '+' : '';
         const labelText = this.groundPlaneEnabled ? 'Roof Uplift' : 'Lift';
-        clSubEl.textContent = `${labelText}: ${liftSign}${forceReadout.liftForceNewtons.toFixed(1)} N (${liftSign}${forceReadout.liftForceLbs.toFixed(1)} lbf)`;
+        this.clSubEl.textContent = `${labelText}: ${liftSign}${forceReadout.liftForceNewtons.toFixed(1)} N (${liftSign}${forceReadout.liftForceLbs.toFixed(1)} lbf)`;
       }
-      if (dragForceEl) {
-        dragForceEl.innerHTML = `${forceReadout.dragForceNewtons.toFixed(1)} <small>N</small>`;
+      if (this.dragForceEl) {
+        this.dragForceEl.innerHTML = `${forceReadout.dragForceNewtons.toFixed(1)} <small>N</small>`;
       }
-      if (dragSubEl) {
-        dragSubEl.textContent = `${forceReadout.dragForceLbs.toFixed(1)} lbf · ${forceReadout.dragForceKgf.toFixed(1)} kgf`;
+      if (this.dragSubEl) {
+        this.dragSubEl.textContent = `${forceReadout.dragForceLbs.toFixed(1)} lbf · ${forceReadout.dragForceKgf.toFixed(1)} kgf`;
       }
     }
   }
@@ -191,5 +192,13 @@ export class TelemetryHudUI {
         </div>
       </div>
     `;
+    this.stepEl = this.container.querySelector('#hud-solver-steps');
+    this.mlupsEl = this.container.querySelector('#hud-solver-mlups');
+    this.cdEl = this.container.querySelector('#hud-cd-value');
+    this.cdSubEl = this.container.querySelector('#hud-cd-sub');
+    this.clEl = this.container.querySelector('#hud-cl-value');
+    this.clSubEl = this.container.querySelector('#hud-cl-sub');
+    this.dragForceEl = this.container.querySelector('#hud-drag-force');
+    this.dragSubEl = this.container.querySelector('#hud-drag-sub');
   }
 }

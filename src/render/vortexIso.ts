@@ -10,6 +10,14 @@ export interface QCriterionResult {
   maxOmega: number;
 }
 
+export interface CompactVortexGPUData {
+  maxQ: number;
+  maxOmega: number;
+  instanceCount: number;
+  /** Interleaved 8 floats per instance: [ix, iy, iz, qVal, ox, oy, oz, omMag] */
+  instances: Float32Array;
+}
+
 /**
  * Computes the Hunt et al. (1988) Q-Criterion and 3D vorticity vector field on the Cartesian grid:
  * Q = 0.5 * (||Omega||^2 - ||S||^2)
@@ -132,6 +140,10 @@ export class VortexIsoVisualizer {
 
   private dummyObject = new THREE.Object3D();
   private defaultOrientation = new THREE.Vector3(0, 1, 0);
+  private tmpColor = new THREE.Color();
+  private tmpRgb: [number, number, number] = [0, 0, 0];
+  private tmpRotQuat = new THREE.Quaternion();
+  private tmpTargetDir = new THREE.Vector3();
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -190,7 +202,68 @@ export class VortexIsoVisualizer {
   }
 
   /**
-   * Updates 3D vortex cores from latest macroscopic velocity field.
+   * Fast GPU-compacted update: renders pre-filtered coherent vortex cores computed on WebGPU
+   * without reading back or iterating over the full 3D velocity field on the CPU.
+   */
+  public updateFromCompactGPU(voxel: VoxelGridResult, gpuData: CompactVortexGPUData): void {
+    if (!this.enabled || !this.instancedMesh) return;
+
+    const { dx, originX, originY, originZ } = voxel;
+    const count = Math.min(this.maxInstances, gpuData.instanceCount);
+    const maxQ = Math.max(1e-6, gpuData.maxQ);
+    const maxOmega = Math.max(1e-4, gpuData.maxOmega);
+    const cutoffQ = this.threshold * maxQ;
+    const data = gpuData.instances;
+
+    const color = this.tmpColor;
+    const rgb = this.tmpRgb;
+    const rotQuat = this.tmpRotQuat;
+    const targetDir = this.tmpTargetDir;
+    const tubeLength = dx * 1.15;
+
+    for (let i = 0; i < count; i++) {
+      const base = i * 8;
+      const ix = data[base];
+      const iy = data[base + 1];
+      const iz = data[base + 2];
+      const qVal = data[base + 3];
+      const ox = data[base + 4];
+      const oy = data[base + 5];
+      const oz = data[base + 6];
+      const omMag = data[base + 7];
+
+      const px = originX + (ix + 0.5) * dx;
+      const py = originY + (iy + 0.5) * dx;
+      const pz = originZ + (iz + 0.5) * dx;
+      this.dummyObject.position.set(px, py, pz);
+
+      const invOm = 1.0 / Math.max(1e-6, omMag);
+      targetDir.set(ox * invOm, oy * invOm, oz * invOm);
+      rotQuat.setFromUnitVectors(this.defaultOrientation, targetDir);
+      this.dummyObject.quaternion.copy(rotQuat);
+
+      const radiusNorm = Math.sqrt(Math.max(0, (qVal - cutoffQ) / maxQ));
+      const tubeRadius = (0.2 + 0.6 * radiusNorm) * dx;
+      this.dummyObject.scale.set(tubeRadius, tubeLength, tubeRadius);
+
+      this.dummyObject.updateMatrix();
+      this.instancedMesh.setMatrixAt(i, this.dummyObject.matrix);
+
+      const normOmega = Math.min(1.0, omMag / maxOmega);
+      sampleCFDColormap(normOmega, rgb);
+      color.setRGB(rgb[0], rgb[1], rgb[2]);
+      this.instancedMesh.setColorAt(i, color);
+    }
+
+    this.instancedMesh.count = count;
+    this.instancedMesh.instanceMatrix.needsUpdate = true;
+    if (this.instancedMesh.instanceColor) {
+      this.instancedMesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Updates 3D vortex cores from latest macroscopic velocity field (CPU fallback).
    */
   public update(params: {
     voxel: VoxelGridResult;
@@ -215,10 +288,10 @@ export class VortexIsoVisualizer {
     });
 
     const cutoffQ = this.threshold * qResult.maxQ;
-    const color = new THREE.Color();
-    const rgb: [number, number, number] = [0, 0, 0];
-    const rotQuat = new THREE.Quaternion();
-    const targetDir = new THREE.Vector3();
+    const color = this.tmpColor;
+    const rgb = this.tmpRgb;
+    const rotQuat = this.tmpRotQuat;
+    const targetDir = this.tmpTargetDir;
 
     let instanceIdx = 0;
 

@@ -1,70 +1,108 @@
 import * as THREE from 'three';
 
-/**
- * Computes the exact projected frontal silhouette area (A_ref) of a triangle mesh
- * normal to the wind direction (+X axis, i.e., projected onto the Y-Z plane).
- *
- * Why this matters:
- * Drag coefficient is defined as Cd = 2 * Fd / (rho * U^2 * A_ref).
- * Simply summing front-facing triangle areas fails when a mesh is non-convex,
- * has internal structures, or self-occludes (e.g., rocket body with fins, shed with roof overhang).
- *
- * Algorithm:
- * 1. Transform all mesh vertices by the model's world transformation matrix.
- * 2. Compute the tight 2D bounding box in the Y-Z projection plane.
- * 3. Rasterize all projected triangles onto a high-resolution 2D supersampled bitmask
- *    grid in the Y-Z plane with analytic edge-coverage anti-aliasing (4x4 subpixel grid per cell).
- * 4. Sum the covered subpixels and multiply by the physical area of each subpixel.
- *
- * For a 1m diameter sphere or 1m^3 cube, a 512x512 grid with 4x4 subpixels (effective 2048x2048)
- * computes the exact projected silhouette area in < 8 ms with < 0.05% error.
- */
-export function computeProjectedFrontalArea(
-  geometry: THREE.BufferGeometry,
-  worldMatrix?: THREE.Matrix4,
-  gridResolution = 512
-): number {
-  const posAttr = geometry.getAttribute('position');
-  if (!posAttr || posAttr.count < 3) {
-    return 0;
-  }
+export interface FrontalAreaMaskResult {
+  area: number;
+  mask: Uint16Array;
+  gridResolution: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
 
-  const indexAttr = geometry.getIndex();
-  const triangleCount = indexAttr ? Math.floor(indexAttr.count / 3) : Math.floor(posAttr.count / 3);
-  if (triangleCount === 0) return 0;
+/**
+ * Computes both the exact projected frontal silhouette area (A_ref) AND the 2D supersampled
+ * coverage mask directly from raw vertex/index arrays (usable both on main thread and in Web Workers).
+ */
+export function computeProjectedFrontalAreaFromRaw(
+  posArray: ArrayLike<number>,
+  indexArray: ArrayLike<number> | null,
+  vertexCount: number,
+  triangleCount: number,
+  matrixElements?: ArrayLike<number>,
+  gridResolution = 512
+): FrontalAreaMaskResult {
+  const emptyResult: FrontalAreaMaskResult = {
+    area: 0,
+    mask: new Uint16Array(0),
+    gridResolution,
+    minY: 0,
+    maxY: 0,
+    minZ: 0,
+    maxZ: 0,
+  };
+
+  if (vertexCount < 3 || triangleCount === 0) {
+    return emptyResult;
+  }
 
   // Extract transformed Y and Z coordinates for each vertex (since wind is along +X,
   // the frontal silhouette plane is the Y-Z plane).
-  const vertexCount = posAttr.count;
   const projY = new Float64Array(vertexCount);
   const projZ = new Float64Array(vertexCount);
 
-  const tmpVec = new THREE.Vector3();
   let minY = Infinity;
   let maxY = -Infinity;
   let minZ = Infinity;
   let maxZ = -Infinity;
 
-  for (let i = 0; i < vertexCount; i++) {
-    tmpVec.fromBufferAttribute(posAttr, i);
-    if (worldMatrix) {
-      tmpVec.applyMatrix4(worldMatrix);
+  if (matrixElements) {
+    const m1 = matrixElements[1], m5 = matrixElements[5], m9 = matrixElements[9], m13 = matrixElements[13];
+    const m2 = matrixElements[2], m6 = matrixElements[6], m10 = matrixElements[10], m14 = matrixElements[14];
+    const m3 = matrixElements[3], m7 = matrixElements[7], m11 = matrixElements[11], m15 = matrixElements[15];
+    const isAffine = m3 === 0 && m7 === 0 && m11 === 0 && m15 === 1;
+
+    if (isAffine) {
+      for (let i = 0; i < vertexCount; i++) {
+        const i3 = i * 3;
+        const x = posArray[i3];
+        const y0 = posArray[i3 + 1];
+        const z0 = posArray[i3 + 2];
+        const y = m1 * x + m5 * y0 + m9 * z0 + m13;
+        const z = m2 * x + m6 * y0 + m10 * z0 + m14;
+        projY[i] = y;
+        projZ[i] = z;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    } else {
+      for (let i = 0; i < vertexCount; i++) {
+        const i3 = i * 3;
+        const x = posArray[i3];
+        const y0 = posArray[i3 + 1];
+        const z0 = posArray[i3 + 2];
+        const w = 1 / (m3 * x + m7 * y0 + m11 * z0 + m15);
+        const y = (m1 * x + m5 * y0 + m9 * z0 + m13) * w;
+        const z = (m2 * x + m6 * y0 + m10 * z0 + m14) * w;
+        projY[i] = y;
+        projZ[i] = z;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
     }
-    const y = tmpVec.y;
-    const z = tmpVec.z;
-    projY[i] = y;
-    projZ[i] = z;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
+  } else {
+    for (let i = 0; i < vertexCount; i++) {
+      const i3 = i * 3;
+      const y = posArray[i3 + 1];
+      const z = posArray[i3 + 2];
+      projY[i] = y;
+      projZ[i] = z;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
   }
 
   const spanY = maxY - minY;
   const spanZ = maxZ - minZ;
 
   if (spanY <= 1e-9 || spanZ <= 1e-9) {
-    return 0;
+    return emptyResult;
   }
 
   // Use a high-resolution binary coverage grid (gridResolution x gridResolution, each cell holding
@@ -76,19 +114,18 @@ export function computeProjectedFrontalArea(
   const invCellY = ny / spanY;
   const invCellZ = nz / spanZ;
 
-  // 4x4 subpixel offsets inside [0, 1] x [0, 1] cell coordinates
-  const subOffsets = [0.125, 0.375, 0.625, 0.875];
-
   for (let t = 0; t < triangleCount; t++) {
     let i0: number, i1: number, i2: number;
-    if (indexAttr) {
-      i0 = indexAttr.getX(t * 3);
-      i1 = indexAttr.getX(t * 3 + 1);
-      i2 = indexAttr.getX(t * 3 + 2);
+    if (indexArray) {
+      const t3 = t * 3;
+      i0 = indexArray[t3];
+      i1 = indexArray[t3 + 1];
+      i2 = indexArray[t3 + 2];
     } else {
-      i0 = t * 3;
-      i1 = t * 3 + 1;
-      i2 = t * 3 + 2;
+      const t3 = t * 3;
+      i0 = t3;
+      i1 = t3 + 1;
+      i2 = t3 + 2;
     }
 
     // Map triangle vertices to grid coordinates [0, nz] x [0, ny]
@@ -114,36 +151,66 @@ export function computeProjectedFrontalArea(
       cy = y1;
     }
 
-    const triMinZ = Math.max(0, Math.floor(Math.min(az, bz, cz)));
-    const triMaxZ = Math.min(nz - 1, Math.floor(Math.max(az, bz, cz)));
-    const triMinY = Math.max(0, Math.floor(Math.min(ay, by, cy)));
-    const triMaxY = Math.min(ny - 1, Math.floor(Math.max(ay, by, cy)));
+    const triMinZ = Math.max(0, Math.floor(az < bz ? (az < cz ? az : cz) : (bz < cz ? bz : cz)));
+    const triMaxZ = Math.min(nz - 1, Math.floor(az > bz ? (az > cz ? az : cz) : (bz > cz ? bz : cz)));
+    const triMinY = Math.max(0, Math.floor(ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy)));
+    const triMaxY = Math.min(ny - 1, Math.floor(ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy)));
 
-    // Edge equations: E(z, y) = (z - zA)*(yB - yA) - (y - yA)*(zB - zA) <= 0 for inside CCW
-    // Or standard CCW cross product: (zB - zA)*(y - yA) - (yB - yA)*(z - zA) >= 0
+    // Standard CCW edge equations: E(z, y) = dz * (y - yA) - dy * (z - zA) >= -1e-9
     const dz01 = bz - az, dy01 = by - ay;
     const dz12 = cz - bz, dy12 = cy - by;
     const dz20 = az - cz, dy20 = ay - cy;
 
+    // Exact linear bounds of E(iz + sz, iy + sy) over [0, 1] x [0, 1] for fast full-cell accept/reject
+    const minOff0 = (dz01 < 0 ? dz01 : 0) + (dy01 > 0 ? -dy01 : 0);
+    const maxOff0 = (dz01 > 0 ? dz01 : 0) + (dy01 < 0 ? -dy01 : 0);
+    const minOff1 = (dz12 < 0 ? dz12 : 0) + (dy12 > 0 ? -dy12 : 0);
+    const maxOff1 = (dz12 > 0 ? dz12 : 0) + (dy12 < 0 ? -dy12 : 0);
+    const minOff2 = (dz20 < 0 ? dz20 : 0) + (dy20 > 0 ? -dy20 : 0);
+    const maxOff2 = (dz20 > 0 ? dz20 : 0) + (dy20 < 0 ? -dy20 : 0);
+
     for (let iy = triMinY; iy <= triMaxY; iy++) {
       const rowOffset = iy * nz;
+      const e0RowBase = dz01 * (iy - ay);
+      const e1RowBase = dz12 * (iy - by);
+      const e2RowBase = dz20 * (iy - cy);
+
       for (let iz = triMinZ; iz <= triMaxZ; iz++) {
         const cellIdx = rowOffset + iz;
         let mask = subpixelMaskGrid[cellIdx];
         if (mask === 0xffff) continue; // All 16 subpixels already covered!
 
+        const e0Corner = e0RowBase - dy01 * (iz - az);
+        if (e0Corner + maxOff0 < -1e-9) continue;
+        const e1Corner = e1RowBase - dy12 * (iz - bz);
+        if (e1Corner + maxOff1 < -1e-9) continue;
+        const e2Corner = e2RowBase - dy20 * (iz - cz);
+        if (e2Corner + maxOff2 < -1e-9) continue;
+
+        // Convexity guarantee: if all 4 cell corners are inside the triangle, all 16 subpixels are inside
+        if (
+          e0Corner + minOff0 >= -1e-9 &&
+          e1Corner + minOff1 >= -1e-9 &&
+          e2Corner + minOff2 >= -1e-9
+        ) {
+          subpixelMaskGrid[cellIdx] = 0xffff;
+          continue;
+        }
+
+        // Exact 4x4 subpixel test for partial edge cells (offsets: 0.125, 0.375, 0.625, 0.875)
         let bit = 1;
         for (let sy = 0; sy < 4; sy++) {
-          const py = iy + subOffsets[sy];
+          const subY = 0.125 + sy * 0.25;
+          const e0y = e0RowBase + dz01 * subY;
+          const e1y = e1RowBase + dz12 * subY;
+          const e2y = e2RowBase + dz20 * subY;
+
           for (let sz = 0; sz < 4; sz++) {
             if ((mask & bit) === 0) {
-              const pz = iz + subOffsets[sz];
-              const e0 = dz01 * (py - ay) - dy01 * (pz - az);
-              if (e0 >= -1e-9) {
-                const e1 = dz12 * (py - by) - dy12 * (pz - bz);
-                if (e1 >= -1e-9) {
-                  const e2 = dz20 * (py - cy) - dy20 * (pz - cz);
-                  if (e2 >= -1e-9) {
+              const pz = iz + (0.125 + sz * 0.25);
+              if (e0y - dy01 * (pz - az) >= -1e-9) {
+                if (e1y - dy12 * (pz - bz) >= -1e-9) {
+                  if (e2y - dy20 * (pz - cz) >= -1e-9) {
                     mask |= bit;
                   }
                 }
@@ -174,6 +241,61 @@ export function computeProjectedFrontalArea(
 
   const totalSubpixels = ny * nz * 16;
   const boundingBoxArea = spanY * spanZ;
+  const area = (totalCoveredSubpixels / totalSubpixels) * boundingBoxArea;
 
-  return (totalCoveredSubpixels / totalSubpixels) * boundingBoxArea;
+  return {
+    area,
+    mask: subpixelMaskGrid,
+    gridResolution,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+  };
+}
+
+/**
+ * Computes both the projected frontal area and its 2D coverage mask for a THREE.BufferGeometry.
+ */
+export function computeProjectedFrontalAreaWithMask(
+  geometry: THREE.BufferGeometry,
+  worldMatrix?: THREE.Matrix4,
+  gridResolution = 512
+): FrontalAreaMaskResult {
+  const posAttr = geometry.getAttribute('position');
+  if (!posAttr || posAttr.count < 3) {
+    return {
+      area: 0,
+      mask: new Uint16Array(0),
+      gridResolution,
+      minY: 0,
+      maxY: 0,
+      minZ: 0,
+      maxZ: 0,
+    };
+  }
+  const indexAttr = geometry.getIndex();
+  const posArray = posAttr.array as ArrayLike<number>;
+  const indexArray = indexAttr ? (indexAttr.array as ArrayLike<number>) : null;
+  const triangleCount = indexArray ? Math.floor(indexArray.length / 3) : Math.floor(posAttr.count / 3);
+  return computeProjectedFrontalAreaFromRaw(
+    posArray,
+    indexArray,
+    posAttr.count,
+    triangleCount,
+    worldMatrix ? worldMatrix.elements : undefined,
+    gridResolution
+  );
+}
+
+/**
+ * Computes the exact projected frontal silhouette area (A_ref) of a triangle mesh
+ * normal to the wind direction (+X axis, i.e., projected onto the Y-Z plane).
+ */
+export function computeProjectedFrontalArea(
+  geometry: THREE.BufferGeometry,
+  worldMatrix?: THREE.Matrix4,
+  gridResolution = 512
+): number {
+  return computeProjectedFrontalAreaWithMask(geometry, worldMatrix, gridResolution).area;
 }

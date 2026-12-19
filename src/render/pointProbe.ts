@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { FluidPreset, TunnelDimensions } from '../core/types';
 import type { VoxelGridResult } from '../geometry/voxelizer';
+import type { MeshBVH } from '../geometry/bvh';
 import { sampleVelocityTrilinear } from './streamlines';
 import { LBM_CONSTANTS } from '../solver/lbmConstants';
 
@@ -109,6 +110,7 @@ export class PointProbeTool {
   private mouse = new THREE.Vector2();
 
   private activeMesh: THREE.Mesh | null = null;
+  private activeBVH: MeshBVH | null = null;
   private sliceMesh: THREE.Mesh | null = null;
   private tunnel: TunnelDimensions = { length: 6, width: 2.8, height: 2.4 };
 
@@ -193,10 +195,22 @@ export class PointProbeTool {
     return this.enabled;
   }
 
-  public setTargets(activeMesh: THREE.Mesh | null, sliceMesh: THREE.Mesh | null, tunnel: TunnelDimensions): void {
+  public setTargets(
+    activeMesh: THREE.Mesh | null,
+    sliceMesh: THREE.Mesh | null,
+    tunnel: TunnelDimensions,
+    bvh?: MeshBVH | null
+  ): void {
     this.activeMesh = activeMesh;
     this.sliceMesh = sliceMesh;
     this.tunnel = tunnel;
+    if (bvh !== undefined) {
+      this.activeBVH = bvh;
+    }
+  }
+
+  public setBVH(bvh: MeshBVH | null): void {
+    this.activeBVH = bvh;
   }
 
   public updateFlowField(params: {
@@ -238,19 +252,48 @@ export class PointProbeTool {
 
     this.raycaster.setFromCamera(this.mouse, this.camera);
 
-    // Targets to check: 1) Active Mesh, 2) Flow Slice Mesh, 3) Tunnel Center Plane
-    const interactables: THREE.Object3D[] = [];
-    if (this.activeMesh && this.activeMesh.visible) interactables.push(this.activeMesh);
-    if (this.sliceMesh && this.sliceMesh.visible) interactables.push(this.sliceMesh);
-
+    // Targets to check: 1) Active Mesh via O(log N) BVH, 2) Flow Slice Mesh (2 tris), 3) Tunnel Center Plane
     let hitPoint: THREE.Vector3 | null = null;
+    let closestDist = Infinity;
     let isMeshSurface = false;
 
-    if (interactables.length > 0) {
-      const hits = this.raycaster.intersectObjects(interactables, true);
-      if (hits.length > 0) {
-        hitPoint = hits[0].point;
-        isMeshSurface = hits[0].object === this.activeMesh;
+    if (this.activeMesh && this.activeMesh.visible) {
+      if (this.activeBVH) {
+        const ray = this.raycaster.ray;
+        const tHit = this.activeBVH.intersectRay(
+          ray.origin.x,
+          ray.origin.y,
+          ray.origin.z,
+          ray.direction.x,
+          ray.direction.y,
+          ray.direction.z
+        );
+        if (tHit > 0) {
+          closestDist = tHit;
+          hitPoint = new THREE.Vector3(
+            ray.origin.x + ray.direction.x * tHit,
+            ray.origin.y + ray.direction.y * tHit,
+            ray.origin.z + ray.direction.z * tHit
+          );
+          isMeshSurface = true;
+        }
+      } else {
+        // Non-recursive fallback so wireframe LineSegments are never raycasted
+        const meshHits = this.raycaster.intersectObject(this.activeMesh, false);
+        if (meshHits.length > 0 && meshHits[0].distance < closestDist) {
+          closestDist = meshHits[0].distance;
+          hitPoint = meshHits[0].point;
+          isMeshSurface = true;
+        }
+      }
+    }
+
+    if (this.sliceMesh && this.sliceMesh.visible) {
+      const sliceHits = this.raycaster.intersectObject(this.sliceMesh, false);
+      if (sliceHits.length > 0 && sliceHits[0].distance < closestDist) {
+        closestDist = sliceHits[0].distance;
+        hitPoint = sliceHits[0].point;
+        isMeshSurface = false;
       }
     }
 

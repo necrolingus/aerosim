@@ -6,8 +6,10 @@ import { eventBus } from '../core/eventBus';
 import { VoxelDebugVisualizer } from './voxelDebugView';
 import { FlowSlicePlaneRenderer } from './slicePlane';
 import type { VoxelGridResult } from '../geometry/voxelizer';
+import type { FrontalAreaMaskResult } from '../geometry/frontalArea';
+import type { MeshBVH } from '../geometry/bvh';
 import { SurfaceHeatmapRenderer, type SurfaceHeatmapMode } from './surfaceHeatmap';
-import { VortexIsoVisualizer } from './vortexIso';
+import { VortexIsoVisualizer, type CompactVortexGPUData } from './vortexIso';
 import { StreamlineRenderer } from './streamlines';
 import { PointProbeTool } from './pointProbe';
 
@@ -37,6 +39,13 @@ export class WindTunnelViewport {
   private groundPlaneEnabled = false;
 
   private onTransformCallback?: (transform: ModelTransform) => void;
+  private onTransformPreviewCallback?: (transform: ModelTransform) => void;
+
+  // Lightweight 2-triangle textured silhouette quad on outlet plane (replaces duplicating high-poly STL)
+  private silhouetteMesh: THREE.Mesh | null = null;
+  private silhouetteTexture: THREE.DataTexture | null = null;
+  private silhouetteRgbaBuf: Uint8Array<ArrayBuffer> | null = null;
+  private silhouetteTexSize = 0;
 
   // Phase 5: Advanced 3D Aerodynamic Visualizers
   private surfaceHeatmap: SurfaceHeatmapRenderer;
@@ -45,8 +54,12 @@ export class WindTunnelViewport {
   private pointProbe: PointProbeTool;
   private lastAnimTimeSec = performance.now() / 1000;
 
-  // Phase 6: Rocket Stability Visualizer (Xcp and Xcg markers)
+  // Phase 6: Reusable Rocket Stability Visualizer markers (Xcp and Xcg)
   private stabilityGroup: THREE.Group;
+  private stabLine: THREE.Line | null = null;
+  private stabLinePositions: Float32Array | null = null;
+  private stabCgMesh: THREE.Mesh | null = null;
+  private stabCpMesh: THREE.Mesh | null = null;
 
   constructor(container: HTMLElement, initialState: WindTunnelState) {
     this.container = container;
@@ -66,15 +79,18 @@ export class WindTunnelViewport {
     this.camera.position.set(-2.6, 1.9, 4.2);
 
     // 3. Renderer setup
+    // preserveDrawingBuffer is false for zero-copy swapchain presentation; PNG export calls renderNow() synchronously before capture.
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
     container.appendChild(this.renderer.domElement);
@@ -90,7 +106,7 @@ export class WindTunnelViewport {
     this.transformControls.setMode(initialState.gizmoMode);
     this.transformControls.addEventListener('dragging-changed', (event) => {
       this.orbitControls.enabled = !event.value;
-      // Trigger frontal area & Reynolds update when user finishes dragging or while dragging
+      // Commit heavy voxelization & frontal-area update only when user releases the gizmo
       if (!event.value && this.activeMesh && this.onTransformCallback) {
         this.emitCurrentTransform();
       }
@@ -99,8 +115,8 @@ export class WindTunnelViewport {
       if (this.activeMesh) {
         this.clampModelToGroundIfEnabled();
         this.boundingBoxHelper?.update();
-        this.updateProjectedSilhouetteShadow();
-        this.emitCurrentTransform();
+        this.markShadowDirty();
+        this.emitTransformPreview();
       }
     });
 
@@ -277,7 +293,10 @@ export class WindTunnelViewport {
     }
 
     this.clampModelToGroundIfEnabled();
-    this.updateProjectedSilhouetteShadow();
+    if (this.silhouetteMesh) {
+      this.silhouetteMesh.position.x = this.currentTunnel.length / 2 - 0.005;
+    }
+    this.markShadowDirty();
   }
 
   private createRectGrid(
@@ -337,6 +356,11 @@ export class WindTunnelViewport {
    * Loads a THREE.BufferGeometry into the Wind Tunnel stage and attaches the interactive transform gizmo.
    */
   public setModelGeometry(geometry: THREE.BufferGeometry, transform: ModelTransform): void {
+    if (this.activeWireframe) {
+      this.activeWireframe.geometry.dispose();
+      (this.activeWireframe.material as THREE.Material).dispose();
+      this.activeWireframe = null;
+    }
     if (this.activeMesh) {
       this.transformControls.detach();
       this.scene.remove(this.activeMesh);
@@ -361,15 +385,24 @@ export class WindTunnelViewport {
     this.activeMesh.castShadow = true;
     this.activeMesh.receiveShadow = true;
 
-    // Subtle CAD edge overlay
-    const edges = new THREE.EdgesGeometry(geometry, 28);
-    const lineMat = new THREE.LineBasicMaterial({
-      color: 0x0f172a,
-      transparent: true,
-      opacity: 0.35,
-    });
-    this.activeWireframe = new THREE.LineSegments(edges, lineMat);
-    this.activeMesh.add(this.activeWireframe);
+    // Subtle CAD edge overlay only for low/medium-poly meshes (avoids multi-second CPU hang and heavy line draws on huge STLs)
+    const indexAttr = geometry.getIndex();
+    const posAttr = geometry.getAttribute('position');
+    const triCount = indexAttr
+      ? Math.floor(indexAttr.count / 3)
+      : posAttr
+      ? Math.floor(posAttr.count / 3)
+      : 0;
+    if (triCount > 0 && triCount <= 25000) {
+      const edges = new THREE.EdgesGeometry(geometry, 28);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: 0x0f172a,
+        transparent: true,
+        opacity: 0.35,
+      });
+      this.activeWireframe = new THREE.LineSegments(edges, lineMat);
+      this.activeMesh.add(this.activeWireframe);
+    }
 
     this.applyTransformToMesh(transform);
     this.scene.add(this.activeMesh);
@@ -380,40 +413,112 @@ export class WindTunnelViewport {
     this.transformControls.attach(this.activeMesh);
     this.surfaceHeatmap.setMesh(this.activeMesh);
     this.pointProbe.setTargets(this.activeMesh, this.flowSliceRenderer.getMesh(), this.currentTunnel);
-    this.updateProjectedSilhouetteShadow();
+    this.markShadowDirty();
   }
 
   /**
-   * Projects a visual silhouette shadow of the model onto the downstream (+X) outlet plane
-   * so users can visually see the exact Frontal Area (A_ref) that blocks the wind.
+   * Renders the projected frontal silhouette (A_ref) onto the downstream (+X) outlet plane
+   * using a single 2-triangle DataTexture quad built from the exact frontal-area coverage mask
+   * (zero duplicate high-poly mesh draws per frame).
    */
-  private updateProjectedSilhouetteShadow(): void {
-    this.clearGroup(this.silhouettePreviewGroup);
-    if (!this.activeMesh) return;
+  public updateProjectedSilhouetteFromMask(maskResult: FrontalAreaMaskResult | null): void {
+    if (!maskResult || maskResult.mask.length === 0) {
+      if (this.silhouetteMesh) {
+        this.silhouetteMesh.visible = false;
+      }
+      return;
+    }
 
-    const silMat = new THREE.MeshBasicMaterial({
-      color: 0xf97316,
-      transparent: true,
-      opacity: 0.26,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
+    const { mask, gridResolution: n, minY, maxY, minZ, maxZ } = maskResult;
+    const spanY = maxY - minY;
+    const spanZ = maxZ - minZ;
+    if (spanY <= 1e-6 || spanZ <= 1e-6) {
+      if (this.silhouetteMesh) this.silhouetteMesh.visible = false;
+      return;
+    }
 
-    const silClone = new THREE.Mesh(this.activeMesh.geometry, silMat);
-    this.activeMesh.updateMatrixWorld();
+    // Downsample 512x512 16-bit mask -> 256x256 RGBA8 texture (or match n if smaller) for crisp, tiny texture upload
+    const stride = n >= 512 ? 2 : 1;
+    const texSize = Math.floor(n / stride);
+    const totalPixels = texSize * texSize;
 
-    // Flatten X coordinate onto outlet plane (+L/2 - 0.005) while preserving Y and Z world coordinates
+    if (!this.silhouetteRgbaBuf || this.silhouetteTexSize !== texSize) {
+      this.silhouetteRgbaBuf = new Uint8Array(totalPixels * 4);
+      this.silhouetteTexture?.dispose();
+      this.silhouetteTexture = new THREE.DataTexture(
+        this.silhouetteRgbaBuf,
+        texSize,
+        texSize,
+        THREE.RGBAFormat
+      );
+      this.silhouetteTexture.magFilter = THREE.LinearFilter;
+      this.silhouetteTexture.minFilter = THREE.LinearFilter;
+      this.silhouetteTexSize = texSize;
+
+      if (this.silhouetteMesh) {
+        const mat = this.silhouetteMesh.material as THREE.MeshBasicMaterial;
+        mat.map = this.silhouetteTexture;
+        mat.needsUpdate = true;
+      }
+    }
+
+    const rgba = this.silhouetteRgbaBuf;
+    const maxCoverage = 16 * stride * stride;
+    for (let ty = 0; ty < texSize; ty++) {
+      const syBase = ty * stride;
+      for (let tz = 0; tz < texSize; tz++) {
+        const szBase = tz * stride;
+        let covered = 0;
+        for (let dy = 0; dy < stride; dy++) {
+          const rowOff = (syBase + dy) * n + szBase;
+          for (let dz = 0; dz < stride; dz++) {
+            let v = mask[rowOff + dz];
+            if (v === 0) continue;
+            if (v === 0xffff) {
+              covered += 16;
+              continue;
+            }
+            v = v - ((v >> 1) & 0x5555);
+            v = (v & 0x3333) + ((v >> 2) & 0x3333);
+            v = (v + (v >> 4)) & 0x0f0f;
+            covered += (v + (v >> 8)) & 0x1f;
+          }
+        }
+        const pIdx = (ty * texSize + tz) * 4;
+        rgba[pIdx] = 249;     // #f97316 R
+        rgba[pIdx + 1] = 115; // #f97316 G
+        rgba[pIdx + 2] = 22;  // #f97316 B
+        rgba[pIdx + 3] = Math.round((covered / maxCoverage) * 76); // ~0.30 max alpha
+      }
+    }
+    this.silhouetteTexture!.needsUpdate = true;
+
+    if (!this.silhouetteMesh) {
+      const planeGeom = new THREE.PlaneGeometry(1, 1);
+      const silMat = new THREE.MeshBasicMaterial({
+        map: this.silhouetteTexture,
+        transparent: true,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      this.silhouetteMesh = new THREE.Mesh(planeGeom, silMat);
+      // Local +X -> World +Z, Local +Y -> World +Y, facing into tunnel (-X)
+      this.silhouetteMesh.rotation.y = -Math.PI / 2;
+      this.silhouettePreviewGroup.add(this.silhouetteMesh);
+    }
+
     const outletX = this.currentTunnel.length / 2 - 0.005;
-    const flattenMatrix = new THREE.Matrix4().set(
-      0.0001, 0, 0, outletX,
-      0, 1, 0, 0,
-      0, 0, 1, 0,
-      0, 0, 0, 1
-    );
+    this.silhouetteMesh.position.set(outletX, 0.5 * (minY + maxY), 0.5 * (minZ + maxZ));
+    this.silhouetteMesh.scale.set(spanZ, spanY, 1);
+    this.silhouetteMesh.visible = true;
+  }
 
-    silClone.matrixAutoUpdate = false;
-    silClone.matrix.multiplyMatrices(flattenMatrix, this.activeMesh.matrixWorld);
-    this.silhouettePreviewGroup.add(silClone);
+  public setModelBVH(bvh: MeshBVH | null): void {
+    this.pointProbe.setBVH(bvh);
+  }
+
+  private markShadowDirty(): void {
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   public applyTransformToMesh(transform: ModelTransform): void {
@@ -428,7 +533,7 @@ export class WindTunnelViewport {
     this.clampModelToGroundIfEnabled();
     this.activeMesh.updateMatrixWorld();
     this.boundingBoxHelper?.update();
-    this.updateProjectedSilhouetteShadow();
+    this.markShadowDirty();
   }
 
   private clampModelToGroundIfEnabled(): void {
@@ -473,9 +578,19 @@ export class WindTunnelViewport {
     this.onTransformCallback = cb;
   }
 
+  public setOnTransformPreview(cb: (transform: ModelTransform) => void): void {
+    this.onTransformPreviewCallback = cb;
+  }
+
   private emitCurrentTransform(): void {
     if (this.onTransformCallback) {
       this.onTransformCallback(this.getCurrentTransform());
+    }
+  }
+
+  private emitTransformPreview(): void {
+    if (this.onTransformPreviewCallback) {
+      this.onTransformPreviewCallback(this.getCurrentTransform());
     }
   }
 
@@ -546,6 +661,22 @@ export class WindTunnelViewport {
     this.surfaceHeatmap.setMode(mode);
   }
 
+  public prepareSurfaceHeatmapMapping(voxel: VoxelGridResult): Uint32Array {
+    return this.surfaceHeatmap.prepareSurfaceMapping(voxel, this.getActiveWorldMatrix());
+  }
+
+  public updateSurfaceHeatmapFromGathered(uxRhoPairs: Float32Array, uInletLattice: number): void {
+    if (this.surfaceHeatmap.getMode() !== 'off') {
+      this.surfaceHeatmap.updateFromGatheredCells(uxRhoPairs, uInletLattice);
+    }
+  }
+
+  public updateVortexCoresFromGPU(voxel: VoxelGridResult, gpuData: CompactVortexGPUData): void {
+    if (this.vortexIso.isEnabled()) {
+      this.vortexIso.updateFromCompactGPU(voxel, gpuData);
+    }
+  }
+
   public setVortexTubes(enabled: boolean, threshold: number): void {
     this.vortexIso.setEnabled(enabled);
     this.vortexIso.setThreshold(threshold);
@@ -571,8 +702,10 @@ export class WindTunnelViewport {
     fluid: FluidPreset;
     rakeY?: number;
     rakeZ?: number;
+    skipSurfaceHeatmap?: boolean;
+    skipVortexIso?: boolean;
   }): void {
-    if (this.surfaceHeatmap.getMode() !== 'off') {
+    if (!params.skipSurfaceHeatmap && this.surfaceHeatmap.getMode() !== 'off') {
       this.surfaceHeatmap.updateFromField({
         voxel: params.voxel,
         rho: params.rho,
@@ -582,7 +715,7 @@ export class WindTunnelViewport {
       });
     }
 
-    if (this.vortexIso.isEnabled()) {
+    if (!params.skipVortexIso && this.vortexIso.isEnabled()) {
       this.vortexIso.update({
         voxel: params.voxel,
         ux: params.ux,
@@ -614,6 +747,7 @@ export class WindTunnelViewport {
    * 1. Center of Gravity (X_cg) as an amber sphere
    * 2. Center of Pressure (X_cp) as a cyan targeting ring along the model centerline
    * 3. A dashed connecting line displaying the static margin
+   * Reuses geometries and materials to avoid per-frame GPU allocation leaks.
    */
   public updateRocketStabilityMarker(params: {
     visible: boolean;
@@ -621,40 +755,54 @@ export class WindTunnelViewport {
     xcg: number;
     diameter: number;
   }): void {
-    this.clearGroup(this.stabilityGroup);
+    this.stabilityGroup.visible = params.visible;
     if (!params.visible) return;
 
     const posY = this.activeMesh ? this.activeMesh.position.y : 0;
     const posZ = this.activeMesh ? this.activeMesh.position.z : 0;
 
-    // Streamwise line connecting Xcg to Xcp
-    const lineMat = new THREE.LineDashedMaterial({
-      color: 0x38bdf8,
-      dashSize: 0.04,
-      gapSize: 0.02,
-    });
-    const lineGeo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(params.xcg, posY, posZ),
-      new THREE.Vector3(params.xcp, posY, posZ),
-    ]);
-    const line = new THREE.Line(lineGeo, lineMat);
-    line.computeLineDistances();
-    this.stabilityGroup.add(line);
+    if (!this.stabLine || !this.stabLinePositions || !this.stabCgMesh || !this.stabCpMesh) {
+      this.stabLinePositions = new Float32Array(6);
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute('position', new THREE.BufferAttribute(this.stabLinePositions, 3));
+      const lineMat = new THREE.LineDashedMaterial({
+        color: 0x38bdf8,
+        dashSize: 0.04,
+        gapSize: 0.02,
+      });
+      this.stabLine = new THREE.Line(lineGeo, lineMat);
+      this.stabilityGroup.add(this.stabLine);
 
-    // Xcg marker: Amber sphere
-    const cgGeo = new THREE.SphereGeometry(Math.max(0.025, params.diameter * 0.07), 16, 16);
-    const cgMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
-    const cgMesh = new THREE.Mesh(cgGeo, cgMat);
-    cgMesh.position.set(params.xcg, posY, posZ);
-    this.stabilityGroup.add(cgMesh);
+      // Unit-radius amber CG sphere (scaled dynamically)
+      const cgGeo = new THREE.SphereGeometry(1.0, 16, 16);
+      const cgMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+      this.stabCgMesh = new THREE.Mesh(cgGeo, cgMat);
+      this.stabilityGroup.add(this.stabCgMesh);
 
-    // Xcp marker: Cyan targeting ring perpendicular to streamwise wind
-    const cpGeo = new THREE.TorusGeometry(Math.max(0.05, params.diameter * 0.22), 0.008, 12, 32);
-    const cpMat = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
-    const cpMesh = new THREE.Mesh(cpGeo, cpMat);
-    cpMesh.rotation.y = Math.PI / 2;
-    cpMesh.position.set(params.xcp, posY, posZ);
-    this.stabilityGroup.add(cpMesh);
+      // Unit-radius cyan CP targeting ring (scaled dynamically)
+      const cpGeo = new THREE.TorusGeometry(1.0, 0.08, 12, 32);
+      const cpMat = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
+      this.stabCpMesh = new THREE.Mesh(cpGeo, cpMat);
+      this.stabCpMesh.rotation.y = Math.PI / 2;
+      this.stabilityGroup.add(this.stabCpMesh);
+    }
+
+    this.stabLinePositions[0] = params.xcg;
+    this.stabLinePositions[1] = posY;
+    this.stabLinePositions[2] = posZ;
+    this.stabLinePositions[3] = params.xcp;
+    this.stabLinePositions[4] = posY;
+    this.stabLinePositions[5] = posZ;
+    (this.stabLine.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    this.stabLine.computeLineDistances();
+
+    const cgRadius = Math.max(0.025, params.diameter * 0.07);
+    this.stabCgMesh.position.set(params.xcg, posY, posZ);
+    this.stabCgMesh.scale.setScalar(cgRadius);
+
+    const cpRadius = Math.max(0.05, params.diameter * 0.22);
+    this.stabCpMesh.position.set(params.xcp, posY, posZ);
+    this.stabCpMesh.scale.setScalar(cpRadius);
   }
 
   /**
@@ -676,6 +824,19 @@ export class WindTunnelViewport {
     while (group.children.length > 0) {
       const child = group.children[0];
       group.remove(child);
+      child.traverse((obj) => {
+        const meshLike = obj as THREE.Mesh;
+        if (meshLike.geometry && meshLike.geometry !== this.activeMesh?.geometry) {
+          meshLike.geometry.dispose();
+        }
+        if (meshLike.material) {
+          if (Array.isArray(meshLike.material)) {
+            meshLike.material.forEach((m) => m.dispose());
+          } else {
+            meshLike.material.dispose();
+          }
+        }
+      });
     }
   }
 

@@ -3,8 +3,11 @@ import collideStreamWgsl from './shaders/collideStream.wgsl?raw';
 import boundaryWgsl from './shaders/boundary.wgsl?raw';
 import postProcessWgsl from './shaders/postProcess.wgsl?raw';
 import forcesWgsl from './shaders/forces.wgsl?raw';
+import vortexQWgsl from './shaders/vortexQ.wgsl?raw';
+import surfaceGatherWgsl from './shaders/surfaceGather.wgsl?raw';
 import { calculateDispatchWorkgroups, D3Q19_COMMON_WGSL, LBM_CONSTANTS } from './lbmConstants';
 import type { VoxelGridResult } from '../geometry/voxelizer';
+import type { CompactVortexGPUData } from '../render/vortexIso';
 import { LBMCpuReferenceSolver, type SliceAxis, type SliceFieldMode } from './lbmCpuReference';
 import {
   computeNormalizedForceCoefficients,
@@ -31,6 +34,15 @@ export interface LBMSolverConfig {
   tunnel: TunnelDimensions;
 }
 
+export interface StepExtractOptions {
+  /** Read full 3D macroscopic volume (only needed for Streamlines or Point Probe) */
+  readMacroField?: boolean;
+  /** Gather compact (ux, rho) pairs for unique STL surface cells on GPU */
+  extractSurfaceGather?: boolean;
+  /** Compute Q-criterion and compact active vortex instances (<= 8192) on GPU */
+  extractVortexCores?: boolean;
+  vortexThreshold?: number;
+}
 /**
  * Orchestrates the Phase 3 & Phase 4 3D Lattice Boltzmann (D3Q19) Fluid Solver on WebGPU
  * + Galilean-Invariant Momentum-Exchange Force Integrator (`forces.wgsl`),
@@ -67,6 +79,9 @@ export class LBMEngine {
   private boundaryPipeline: GPUComputePipeline | null = null;
   private postProcessPipeline: GPUComputePipeline | null = null;
   private forcesPipeline: GPUComputePipeline | null = null;
+  private vortexQPipeline: GPUComputePipeline | null = null;
+  private vortexCompactPipeline: GPUComputePipeline | null = null;
+  private surfaceGatherPipeline: GPUComputePipeline | null = null;
 
   private paramsBuffer: GPUBuffer | null = null;
   private forceParamsBuffer: GPUBuffer | null = null;
@@ -82,6 +97,32 @@ export class LBMEngine {
   private forceReadbackBuffer: GPUBuffer | null = null;
   private sliceRgbaBuffer: GPUBuffer | null = null;
   private sliceReadbackBuffer: GPUBuffer | null = null;
+
+  // Lazy GPU buffers for Phase 5 Vortex Q-Criterion Compaction (<= 256 KB readback)
+  private readonly maxVortexInstances = 8192;
+  private vortexParamsBuffer: GPUBuffer | null = null;
+  private vortexFieldBuffer: GPUBuffer | null = null;
+  private vortexStatsBuffer: GPUBuffer | null = null;
+  private vortexStatsReadbackBuffer: GPUBuffer | null = null;
+  private vortexInstancesBuffer: GPUBuffer | null = null;
+  private vortexInstancesReadbackBuffer: GPUBuffer | null = null;
+  private vortexCpuInstances = new Float32Array(8192 * 8);
+
+  // Lazy GPU buffers for Phase 5 Sparse Surface Heatmap Gather (~40-250 KB readback)
+  private surfaceGatherParamsBuffer: GPUBuffer | null = null;
+  private surfaceCellIndicesBuffer: GPUBuffer | null = null;
+  private surfaceGatherOutBuffer: GPUBuffer | null = null;
+  private surfaceGatherReadbackBuffer: GPUBuffer | null = null;
+  private surfaceGatherCellCount = 0;
+  private surfaceGatherCpuBuf = new Float32Array(0);
+  private pendingSurfaceGatherCells: Uint32Array | null = null;
+
+  // Reusable CPU readback arrays (eliminates per-frame 16-175 MB GC allocations)
+  private cachedSliceRgba: Uint8Array | null = null;
+  private cachedMacroUx: Float32Array | null = null;
+  private cachedMacroUy: Float32Array | null = null;
+  private cachedMacroUz: Float32Array | null = null;
+  private cachedMacroRho: Float32Array | null = null;
 
   private pingPong = 0; // 0: A->B, 1: B->A
   private allocatedTotalCells = 0;
@@ -102,6 +143,8 @@ export class LBMEngine {
     const boundaryMod = device.createShaderModule({ code: D3Q19_COMMON_WGSL + '\n' + boundaryWgsl });
     const postMod = device.createShaderModule({ code: D3Q19_COMMON_WGSL + '\n' + postProcessWgsl });
     const forcesMod = device.createShaderModule({ code: D3Q19_COMMON_WGSL + '\n' + forcesWgsl });
+    const vortexMod = device.createShaderModule({ code: D3Q19_COMMON_WGSL + '\n' + vortexQWgsl });
+    const surfaceGatherMod = device.createShaderModule({ code: D3Q19_COMMON_WGSL + '\n' + surfaceGatherWgsl });
 
     this.initPipeline = device.createComputePipeline({
       layout: 'auto',
@@ -122,6 +165,115 @@ export class LBMEngine {
     this.forcesPipeline = device.createComputePipeline({
       layout: 'auto',
       compute: { module: forcesMod, entryPoint: 'main' },
+    });
+    this.vortexQPipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: vortexMod, entryPoint: 'computeQAndMax' },
+    });
+    this.vortexCompactPipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: vortexMod, entryPoint: 'compactVortex' },
+    });
+    this.surfaceGatherPipeline = device.createComputePipeline({
+      layout: 'auto',
+      compute: { module: surfaceGatherMod, entryPoint: 'main' },
+    });
+  }
+
+  /**
+   * Registers the unique lattice cell indices touched by the active STL surface for sparse GPU gather.
+   * Safely deferred if a GPU readback is currently in flight.
+   */
+  public setSurfaceGatherCells(uniqueCellIndices: Uint32Array): void {
+    if (!this.device) return;
+    if (this.isBusy) {
+      this.pendingSurfaceGatherCells = new Uint32Array(uniqueCellIndices);
+      return;
+    }
+    this.applySurfaceGatherCells(uniqueCellIndices);
+  }
+
+  private applySurfaceGatherCells(uniqueCellIndices: Uint32Array): void {
+    if (!this.device || !this.voxel) return;
+    this.surfaceCellIndicesBuffer?.destroy();
+    this.surfaceGatherOutBuffer?.destroy();
+    this.surfaceGatherReadbackBuffer?.destroy();
+    this.surfaceCellIndicesBuffer = null;
+    this.surfaceGatherOutBuffer = null;
+    this.surfaceGatherReadbackBuffer = null;
+
+    const count = uniqueCellIndices.length;
+    this.surfaceGatherCellCount = count;
+    if (count === 0) return;
+
+    if (!this.surfaceGatherParamsBuffer) {
+      this.surfaceGatherParamsBuffer = this.device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+
+    const totalCells = this.voxel.nx * this.voxel.ny * this.voxel.nz;
+    const pBuf = new Uint32Array([count, totalCells, 0, 0]);
+    this.device.queue.writeBuffer(this.surfaceGatherParamsBuffer, 0, pBuf.buffer);
+
+    const idxBytes = Math.max(16, count * 4);
+    this.surfaceCellIndicesBuffer = this.device.createBuffer({
+      size: idxBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(
+      this.surfaceCellIndicesBuffer,
+      0,
+      uniqueCellIndices.buffer as ArrayBuffer,
+      uniqueCellIndices.byteOffset,
+      uniqueCellIndices.byteLength
+    );
+
+    const outBytes = Math.max(16, count * 8);
+    this.surfaceGatherOutBuffer = this.device.createBuffer({
+      size: outBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    this.surfaceGatherReadbackBuffer = this.device.createBuffer({
+      size: outBytes,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    if (this.surfaceGatherCpuBuf.length < count * 2) {
+      this.surfaceGatherCpuBuf = new Float32Array(count * 2);
+    }
+  }
+
+  private ensureVortexBuffers(totalCells: number): void {
+    if (!this.device) return;
+    if (this.vortexFieldBuffer && this.vortexParamsBuffer && this.vortexStatsBuffer && this.vortexInstancesBuffer) {
+      return;
+    }
+
+    this.vortexParamsBuffer = this.device.createBuffer({
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.vortexFieldBuffer = this.device.createBuffer({
+      size: Math.max(16, totalCells * 16),
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.vortexStatsBuffer = this.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.vortexStatsReadbackBuffer = this.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const instBytes = this.maxVortexInstances * 32;
+    this.vortexInstancesBuffer = this.device.createBuffer({
+      size: instBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    this.vortexInstancesReadbackBuffer = this.device.createBuffer({
+      size: instBytes,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
   }
 
@@ -398,12 +550,12 @@ export class LBMEngine {
   }
 
   /**
-   * Advances the 3D LBM simulation by `substeps` iterations and returns both the updated 2D slice RGBA8 pixels
-   * and the integrated AerodynamicForceReadout (Cd, Cl, Drag Newtons/lbs, Pitching Moment, Convergence state).
+   * Advances the 3D LBM simulation by `substeps` iterations and returns the updated 2D slice RGBA8 pixels,
+   * integrated AerodynamicForceReadout, and any requested Phase 5 compact GPU visual data.
    */
   public async stepAndExtractSlice(
     substeps = 4,
-    readMacroField = false
+    optionsOrReadMacro: boolean | StepExtractOptions = false
   ): Promise<{
     width: number;
     height: number;
@@ -416,8 +568,19 @@ export class LBMEngine {
       uz: Float32Array;
       rho: Float32Array;
     };
+    surfaceGatherData?: Float32Array;
+    vortexData?: CompactVortexGPUData;
   } | null> {
     if (!this.voxel || this.isBusy) return null;
+
+    const opts: StepExtractOptions =
+      typeof optionsOrReadMacro === 'boolean'
+        ? { readMacroField: optionsOrReadMacro }
+        : optionsOrReadMacro;
+    const readMacroField = Boolean(opts.readMacroField);
+    const extractSurfaceGather = Boolean(opts.extractSurfaceGather);
+    const extractVortexCores = Boolean(opts.extractVortexCores);
+    const vortexThreshold = opts.vortexThreshold ?? 0.2;
 
     if (
       !this.device ||
@@ -463,7 +626,8 @@ export class LBMEngine {
         frontalAreaM2: this.config.frontalAreaM2,
       });
 
-      const macroField = readMacroField
+      const needCpuMacro = readMacroField || extractSurfaceGather || extractVortexCores;
+      const macroField = needCpuMacro
         ? {
             ux: this.cpuSolver.ux,
             uy: this.cpuSolver.uy,
@@ -477,6 +641,12 @@ export class LBMEngine {
 
     this.isBusy = true;
     try {
+      if (this.pendingSurfaceGatherCells) {
+        const queued = this.pendingSurfaceGatherCells;
+        this.pendingSurfaceGatherCells = null;
+        this.applySurfaceGatherCells(queued);
+      }
+
       const totalCells = this.voxel.nx * this.voxel.ny * this.voxel.nz;
       const [cellWx, cellWy, cellWz] = calculateDispatchWorkgroups(totalCells);
 
@@ -526,7 +696,7 @@ export class LBMEngine {
         this.stepCount++;
       }
 
-      // Dispatch Post-Process Slice Extraction & GPU Momentum-Exchange Force Reduction
+      // Dispatch Post-Process Slice Extraction, Force Reduction, and optional Phase 5 GPU passes
       const { width, height } = this.getSliceDimensions();
       const slicePixels = width * height;
       const sliceBytes = slicePixels * 4;
@@ -545,7 +715,42 @@ export class LBMEngine {
       const forceBytes = Math.max(32, boundaryCellCount * 32);
       const postStepSrcBuf = this.pingPong === 0 ? this.fBufferA! : this.fBufferB!;
 
+      const canSurfaceGather =
+        extractSurfaceGather &&
+        !readMacroField &&
+        this.surfaceGatherPipeline !== null &&
+        this.surfaceGatherCellCount > 0 &&
+        this.surfaceGatherParamsBuffer !== null &&
+        this.surfaceCellIndicesBuffer !== null &&
+        this.surfaceGatherOutBuffer !== null &&
+        this.surfaceGatherReadbackBuffer !== null;
+
+      const canVortexGPU =
+        extractVortexCores &&
+        this.vortexQPipeline !== null &&
+        this.vortexCompactPipeline !== null;
+
+      if (canVortexGPU) {
+        this.ensureVortexBuffers(totalCells);
+        const vpBuf = new ArrayBuffer(32);
+        const vpU32 = new Uint32Array(vpBuf);
+        const vpF32 = new Float32Array(vpBuf);
+        vpU32[0] = this.voxel.nx;
+        vpU32[1] = this.voxel.ny;
+        vpU32[2] = this.voxel.nz;
+        vpU32[3] = totalCells;
+        vpF32[4] = this.voxel.dx;
+        vpF32[5] = vortexThreshold;
+        vpU32[6] = this.maxVortexInstances;
+        vpU32[7] = 0;
+        this.device.queue.writeBuffer(this.vortexParamsBuffer!, 0, vpBuf);
+      }
+
       const encoder = this.device.createCommandEncoder();
+      if (canVortexGPU) {
+        encoder.clearBuffer(this.vortexStatsBuffer!, 0, 16);
+      }
+
       const pass = encoder.beginComputePass();
       pass.setPipeline(this.postProcessPipeline);
       pass.setBindGroup(0, postBG);
@@ -568,6 +773,52 @@ export class LBMEngine {
         const [forceWx, forceWy, forceWz] = calculateDispatchWorkgroups(boundaryCellCount);
         pass.dispatchWorkgroups(forceWx, forceWy, forceWz);
       }
+
+      if (canSurfaceGather) {
+        const gatherBG = this.device.createBindGroup({
+          layout: this.surfaceGatherPipeline!.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.surfaceGatherParamsBuffer! } },
+            { binding: 1, resource: { buffer: this.macroBuffer! } },
+            { binding: 2, resource: { buffer: this.surfaceCellIndicesBuffer! } },
+            { binding: 3, resource: { buffer: this.surfaceGatherOutBuffer! } },
+          ],
+        });
+        pass.setPipeline(this.surfaceGatherPipeline!);
+        pass.setBindGroup(0, gatherBG);
+        const [gWx, gWy, gWz] = calculateDispatchWorkgroups(this.surfaceGatherCellCount);
+        pass.dispatchWorkgroups(gWx, gWy, gWz);
+      }
+
+      if (canVortexGPU) {
+        const vortexQBG = this.device.createBindGroup({
+          layout: this.vortexQPipeline!.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.vortexParamsBuffer! } },
+            { binding: 1, resource: { buffer: this.cellFlagsBuffer! } },
+            { binding: 2, resource: { buffer: this.macroBuffer! } },
+            { binding: 3, resource: { buffer: this.vortexFieldBuffer! } },
+            { binding: 4, resource: { buffer: this.vortexStatsBuffer! } },
+          ],
+        });
+        pass.setPipeline(this.vortexQPipeline!);
+        pass.setBindGroup(0, vortexQBG);
+        pass.dispatchWorkgroups(cellWx, cellWy, cellWz);
+
+        const vortexCompactBG = this.device.createBindGroup({
+          layout: this.vortexCompactPipeline!.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.vortexParamsBuffer! } },
+            { binding: 1, resource: { buffer: this.cellFlagsBuffer! } },
+            { binding: 3, resource: { buffer: this.vortexFieldBuffer! } },
+            { binding: 4, resource: { buffer: this.vortexStatsBuffer! } },
+            { binding: 5, resource: { buffer: this.vortexInstancesBuffer! } },
+          ],
+        });
+        pass.setPipeline(this.vortexCompactPipeline!);
+        pass.setBindGroup(0, vortexCompactBG);
+        pass.dispatchWorkgroups(cellWx, cellWy, cellWz);
+      }
       pass.end();
 
       encoder.copyBufferToBuffer(this.sliceRgbaBuffer!, 0, this.sliceReadbackBuffer!, 0, sliceBytes);
@@ -577,6 +828,27 @@ export class LBMEngine {
       const macroBytes = totalCells * 16;
       if (readMacroField && this.macroBuffer && this.macroReadbackBuffer) {
         encoder.copyBufferToBuffer(this.macroBuffer, 0, this.macroReadbackBuffer, 0, macroBytes);
+      }
+      const gatherBytes = this.surfaceGatherCellCount * 8;
+      if (canSurfaceGather) {
+        encoder.copyBufferToBuffer(
+          this.surfaceGatherOutBuffer!,
+          0,
+          this.surfaceGatherReadbackBuffer!,
+          0,
+          gatherBytes
+        );
+      }
+      const vortexInstBytes = this.maxVortexInstances * 32;
+      if (canVortexGPU) {
+        encoder.copyBufferToBuffer(this.vortexStatsBuffer!, 0, this.vortexStatsReadbackBuffer!, 0, 16);
+        encoder.copyBufferToBuffer(
+          this.vortexInstancesBuffer!,
+          0,
+          this.vortexInstancesReadbackBuffer!,
+          0,
+          vortexInstBytes
+        );
       }
       this.device.queue.submit([encoder.finish()]);
 
@@ -588,6 +860,15 @@ export class LBMEngine {
             : Promise.resolve(),
           readMacroField && this.macroReadbackBuffer
             ? this.macroReadbackBuffer.mapAsync(GPUMapMode.READ, 0, macroBytes)
+            : Promise.resolve(),
+          canSurfaceGather
+            ? this.surfaceGatherReadbackBuffer!.mapAsync(GPUMapMode.READ, 0, gatherBytes)
+            : Promise.resolve(),
+          canVortexGPU
+            ? this.vortexStatsReadbackBuffer!.mapAsync(GPUMapMode.READ, 0, 16)
+            : Promise.resolve(),
+          canVortexGPU
+            ? this.vortexInstancesReadbackBuffer!.mapAsync(GPUMapMode.READ, 0, vortexInstBytes)
             : Promise.resolve(),
         ]);
       } catch (err: unknown) {
@@ -602,17 +883,26 @@ export class LBMEngine {
       if (!this.sliceReadbackBuffer) return null;
 
       const mappedSlice = this.sliceReadbackBuffer.getMappedRange(0, sliceBytes);
-      const rgba = new Uint8Array(sliceBytes);
-      rgba.set(new Uint8Array(mappedSlice));
+      if (!this.cachedSliceRgba || this.cachedSliceRgba.length !== sliceBytes) {
+        this.cachedSliceRgba = new Uint8Array(sliceBytes);
+      }
+      this.cachedSliceRgba.set(new Uint8Array(mappedSlice));
       this.sliceReadbackBuffer.unmap();
+      const rgba = this.cachedSliceRgba;
 
       let macroField: { ux: Float32Array; uy: Float32Array; uz: Float32Array; rho: Float32Array } | undefined = undefined;
       if (readMacroField && this.macroReadbackBuffer) {
         const mappedMacro = new Float32Array(this.macroReadbackBuffer.getMappedRange(0, macroBytes));
-        const ux = new Float32Array(totalCells);
-        const uy = new Float32Array(totalCells);
-        const uz = new Float32Array(totalCells);
-        const rho = new Float32Array(totalCells);
+        if (!this.cachedMacroUx || this.cachedMacroUx.length !== totalCells) {
+          this.cachedMacroUx = new Float32Array(totalCells);
+          this.cachedMacroUy = new Float32Array(totalCells);
+          this.cachedMacroUz = new Float32Array(totalCells);
+          this.cachedMacroRho = new Float32Array(totalCells);
+        }
+        const ux = this.cachedMacroUx;
+        const uy = this.cachedMacroUy!;
+        const uz = this.cachedMacroUz!;
+        const rho = this.cachedMacroRho!;
         for (let i = 0; i < totalCells; i++) {
           const b = i * 4;
           ux[i] = mappedMacro[b];
@@ -622,6 +912,42 @@ export class LBMEngine {
         }
         this.macroReadbackBuffer.unmap();
         macroField = { ux, uy, uz, rho };
+      }
+
+      let surfaceGatherData: Float32Array | undefined = undefined;
+      if (canSurfaceGather && this.surfaceGatherReadbackBuffer) {
+        const mappedGather = new Float32Array(
+          this.surfaceGatherReadbackBuffer.getMappedRange(0, gatherBytes)
+        );
+        this.surfaceGatherCpuBuf.set(mappedGather);
+        this.surfaceGatherReadbackBuffer.unmap();
+        surfaceGatherData = this.surfaceGatherCpuBuf;
+      }
+
+      let vortexData: CompactVortexGPUData | undefined = undefined;
+      if (canVortexGPU && this.vortexStatsReadbackBuffer && this.vortexInstancesReadbackBuffer) {
+        const statsBuf = this.vortexStatsReadbackBuffer.getMappedRange(0, 16);
+        const statsF32 = new Float32Array(statsBuf);
+        const statsU32 = new Uint32Array(statsBuf);
+        const maxQ = Math.max(1e-6, statsF32[0]);
+        const maxOmega = Math.max(1e-6, statsF32[1]);
+        const instanceCount = Math.min(this.maxVortexInstances, statsU32[2]);
+        this.vortexStatsReadbackBuffer.unmap();
+
+        const mappedInst = new Float32Array(
+          this.vortexInstancesReadbackBuffer.getMappedRange(0, vortexInstBytes)
+        );
+        if (instanceCount > 0) {
+          this.vortexCpuInstances.set(mappedInst.subarray(0, instanceCount * 8));
+        }
+        this.vortexInstancesReadbackBuffer.unmap();
+
+        vortexData = {
+          maxQ,
+          maxOmega,
+          instanceCount,
+          instances: this.vortexCpuInstances,
+        };
       }
 
       let fxLat = 0;
@@ -668,7 +994,16 @@ export class LBMEngine {
         frontalAreaM2: this.config.frontalAreaM2,
       });
 
-      return { width, height, rgba, stepCount: this.stepCount, forceReadout, macroField };
+      return {
+        width,
+        height,
+        rgba,
+        stepCount: this.stepCount,
+        forceReadout,
+        macroField,
+        surfaceGatherData,
+        vortexData,
+      };
     } finally {
       this.isBusy = false;
     }
@@ -706,5 +1041,32 @@ export class LBMEngine {
     this.forceReadbackBuffer?.destroy();
     this.sliceRgbaBuffer?.destroy();
     this.sliceReadbackBuffer?.destroy();
+    this.vortexParamsBuffer?.destroy();
+    this.vortexFieldBuffer?.destroy();
+    this.vortexStatsBuffer?.destroy();
+    this.vortexStatsReadbackBuffer?.destroy();
+    this.vortexInstancesBuffer?.destroy();
+    this.vortexInstancesReadbackBuffer?.destroy();
+    this.surfaceGatherParamsBuffer?.destroy();
+    this.surfaceCellIndicesBuffer?.destroy();
+    this.surfaceGatherOutBuffer?.destroy();
+    this.surfaceGatherReadbackBuffer?.destroy();
+
+    this.vortexParamsBuffer = null;
+    this.vortexFieldBuffer = null;
+    this.vortexStatsBuffer = null;
+    this.vortexStatsReadbackBuffer = null;
+    this.vortexInstancesBuffer = null;
+    this.vortexInstancesReadbackBuffer = null;
+    this.surfaceGatherParamsBuffer = null;
+    this.surfaceCellIndicesBuffer = null;
+    this.surfaceGatherOutBuffer = null;
+    this.surfaceGatherReadbackBuffer = null;
+    this.surfaceGatherCellCount = 0;
+
+    this.cachedMacroUx = null;
+    this.cachedMacroUy = null;
+    this.cachedMacroUz = null;
+    this.cachedMacroRho = null;
   }
 }
