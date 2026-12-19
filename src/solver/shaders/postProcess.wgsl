@@ -16,6 +16,10 @@ struct SolverParams {
   sliceAxis: u32,   // 0 = Z-slice (XY plane), 1 = Y-slice (XZ plane), 2 = X-slice (YZ plane)
   sliceIndex: u32,
   fieldMode: u32,   // 0 = Velocity Magnitude, 1 = Vorticity Magnitude (Curl), 2 = Pressure Coefficient (Cp)
+  domainBoundaryCount: u32,
+  writeInteriorMacro: u32,
+  _pad0: u32,
+  _pad1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: SolverParams;

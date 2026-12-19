@@ -86,6 +86,8 @@ export class LBMEngine {
   private paramsBuffer: GPUBuffer | null = null;
   private forceParamsBuffer: GPUBuffer | null = null;
   private cellFlagsBuffer: GPUBuffer | null = null;
+  private domainBoundaryIndicesBuffer: GPUBuffer | null = null;
+  private domainBoundaryCount = 0;
   private fBufferA: GPUBuffer | null = null;
   private fBufferB: GPUBuffer | null = null;
   private macroBuffer: GPUBuffer | null = null;
@@ -97,6 +99,18 @@ export class LBMEngine {
   private forceReadbackBuffer: GPUBuffer | null = null;
   private sliceRgbaBuffer: GPUBuffer | null = null;
   private sliceReadbackBuffer: GPUBuffer | null = null;
+
+  // Batched substep uniform staging & pre-allocated BindGroups (1 queue.submit per frame, 0 per-frame createBindGroup)
+  private readonly maxBatchSubsteps = 8;
+  private readonly paramsStride = 256; // WebGPU minUniformBufferOffsetAlignment
+  private paramsStaging = new ArrayBuffer(8 * 256);
+  private cachedCollideBG: [GPUBindGroup[], GPUBindGroup[]] = [[], []];
+  private cachedBoundaryBG: [GPUBindGroup[], GPUBindGroup[]] = [[], []];
+  private cachedPostBG: GPUBindGroup[] = [];
+  private cachedForceBG: [GPUBindGroup | null, GPUBindGroup | null] = [null, null];
+  private allocatedNx = 0;
+  private allocatedNy = 0;
+  private allocatedNz = 0;
 
   // Lazy GPU buffers for Phase 5 Vortex Q-Criterion Compaction (<= 256 KB readback)
   private readonly maxVortexInstances = 8192;
@@ -312,14 +326,22 @@ export class LBMEngine {
     }
 
     const totalCells = voxel.nx * voxel.ny * voxel.nz;
-    const needsRealloc = totalCells !== this.allocatedTotalCells || !this.fBufferA;
+    const needsRealloc =
+      totalCells !== this.allocatedTotalCells ||
+      voxel.nx !== this.allocatedNx ||
+      voxel.ny !== this.allocatedNy ||
+      voxel.nz !== this.allocatedNz ||
+      !this.fBufferA;
 
     if (needsRealloc) {
       this.destroyBuffers();
       this.allocatedTotalCells = totalCells;
+      this.allocatedNx = voxel.nx;
+      this.allocatedNy = voxel.ny;
+      this.allocatedNz = voxel.nz;
 
       this.paramsBuffer = this.device.createBuffer({
-        size: 64,
+        size: this.maxBatchSubsteps * this.paramsStride,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
 
@@ -332,6 +354,35 @@ export class LBMEngine {
         size: totalCells * 4,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
+
+      // Build compact list of outer tunnel domain face cells so boundary.wgsl skips >94% interior cells
+      const { nx, ny, nz } = voxel;
+      const hasSideWalls = nz > 4;
+      const domList: number[] = [];
+      for (let iz = 0; iz < nz; iz++) {
+        const zWall = hasSideWalls && (iz === 0 || iz === nz - 1);
+        for (let iy = 0; iy < ny; iy++) {
+          const yWall = iy === 0 || iy === ny - 1;
+          const rowOff = nx * (iy + ny * iz);
+          if (zWall || yWall) {
+            for (let ix = 0; ix < nx; ix++) {
+              domList.push(rowOff + ix);
+            }
+          } else {
+            domList.push(rowOff);
+            if (nx > 1) domList.push(rowOff + nx - 1);
+          }
+        }
+      }
+      const domU32 = new Uint32Array(domList);
+      this.domainBoundaryCount = domU32.length;
+      this.domainBoundaryIndicesBuffer = this.device.createBuffer({
+        size: Math.max(16, domU32.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      if (domU32.length > 0) {
+        this.device.queue.writeBuffer(this.domainBoundaryIndicesBuffer, 0, domU32.buffer);
+      }
 
       const fBytes = totalCells * 19 * 4;
       this.fBufferA = this.device.createBuffer({
@@ -362,8 +413,10 @@ export class LBMEngine {
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
 
+      // Workgroup-reduced partial force sums: 1 vec4<f32> (16 bytes) per 64 boundary cells
       const maxBoundaryCells = Math.max(2048, Math.ceil(totalCells * 0.35));
-      const maxForceBytes = maxBoundaryCells * 32;
+      const maxForceWorkgroups = Math.max(64, Math.ceil(maxBoundaryCells / 64));
+      const maxForceBytes = maxForceWorkgroups * 16;
       this.forceMomentsBuffer = this.device.createBuffer({
         size: maxForceBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
@@ -428,6 +481,8 @@ export class LBMEngine {
       );
     }
 
+    this.rebuildCachedBindGroups();
+
     if (resetFlow || needsRealloc) {
       this.stepCount = 0;
       this.pingPong = 0;
@@ -436,6 +491,115 @@ export class LBMEngine {
     } else {
       this.uploadUniformParams();
     }
+  }
+
+  private rebuildCachedBindGroups(): void {
+    if (
+      !this.device ||
+      !this.collidePipeline ||
+      !this.boundaryPipeline ||
+      !this.postProcessPipeline ||
+      !this.forcesPipeline ||
+      !this.paramsBuffer ||
+      !this.forceParamsBuffer ||
+      !this.cellFlagsBuffer ||
+      !this.domainBoundaryIndicesBuffer ||
+      !this.fBufferA ||
+      !this.fBufferB ||
+      !this.macroBuffer ||
+      !this.boundaryMapBuffer ||
+      !this.boundaryIndicesBuffer ||
+      !this.boundaryQBuffer ||
+      !this.sliceRgbaBuffer ||
+      !this.forceMomentsBuffer
+    ) {
+      return;
+    }
+
+    const collideLayout = this.collidePipeline.getBindGroupLayout(0);
+    const boundaryLayout = this.boundaryPipeline.getBindGroupLayout(0);
+    const postLayout = this.postProcessPipeline.getBindGroupLayout(0);
+    const forceLayout = this.forcesPipeline.getBindGroupLayout(0);
+
+    this.cachedCollideBG = [[], []];
+    this.cachedBoundaryBG = [[], []];
+    this.cachedPostBG = [];
+
+    for (let slot = 0; slot < this.maxBatchSubsteps; slot++) {
+      const paramBinding = {
+        buffer: this.paramsBuffer,
+        offset: slot * this.paramsStride,
+        size: 64,
+      };
+
+      for (let pp = 0; pp < 2; pp++) {
+        const srcBuf = pp === 0 ? this.fBufferA : this.fBufferB;
+        const dstBuf = pp === 0 ? this.fBufferB : this.fBufferA;
+
+        this.cachedCollideBG[pp].push(
+          this.device.createBindGroup({
+            layout: collideLayout,
+            entries: [
+              { binding: 0, resource: paramBinding },
+              { binding: 1, resource: { buffer: this.cellFlagsBuffer } },
+              { binding: 2, resource: { buffer: srcBuf } },
+              { binding: 3, resource: { buffer: dstBuf } },
+              { binding: 4, resource: { buffer: this.macroBuffer } },
+              { binding: 5, resource: { buffer: this.boundaryMapBuffer } },
+              { binding: 6, resource: { buffer: this.boundaryQBuffer } },
+            ],
+          })
+        );
+
+        this.cachedBoundaryBG[pp].push(
+          this.device.createBindGroup({
+            layout: boundaryLayout,
+            entries: [
+              { binding: 0, resource: paramBinding },
+              { binding: 1, resource: { buffer: this.cellFlagsBuffer } },
+              { binding: 2, resource: { buffer: this.domainBoundaryIndicesBuffer } },
+              { binding: 3, resource: { buffer: dstBuf } },
+              { binding: 4, resource: { buffer: this.macroBuffer } },
+            ],
+          })
+        );
+      }
+
+      this.cachedPostBG.push(
+        this.device.createBindGroup({
+          layout: postLayout,
+          entries: [
+            { binding: 0, resource: paramBinding },
+            { binding: 1, resource: { buffer: this.cellFlagsBuffer } },
+            { binding: 4, resource: { buffer: this.macroBuffer } },
+            { binding: 7, resource: { buffer: this.sliceRgbaBuffer } },
+          ],
+        })
+      );
+    }
+
+    this.cachedForceBG = [
+      this.device.createBindGroup({
+        layout: forceLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.forceParamsBuffer } },
+          { binding: 1, resource: { buffer: this.fBufferA } },
+          { binding: 2, resource: { buffer: this.boundaryIndicesBuffer } },
+          { binding: 3, resource: { buffer: this.boundaryQBuffer } },
+          { binding: 4, resource: { buffer: this.forceMomentsBuffer } },
+        ],
+      }),
+      this.device.createBindGroup({
+        layout: forceLayout,
+        entries: [
+          { binding: 0, resource: { buffer: this.forceParamsBuffer } },
+          { binding: 1, resource: { buffer: this.fBufferB } },
+          { binding: 2, resource: { buffer: this.boundaryIndicesBuffer } },
+          { binding: 3, resource: { buffer: this.boundaryQBuffer } },
+          { binding: 4, resource: { buffer: this.forceMomentsBuffer } },
+        ],
+      }),
+    ];
   }
 
   public updateConfig(config: Partial<LBMSolverConfig>): void {
@@ -479,31 +643,46 @@ export class LBMEngine {
     };
   }
 
+  private writeSubstepParamsBatch(substeps: number): void {
+    if (!this.device || !this.paramsBuffer || !this.voxel) return;
+    const { nx, ny, nz } = this.voxel;
+    const totalCells = nx * ny * nz;
+    const { sliceIndex, axisCode } = this.getSliceDimensions();
+    const fieldCode = this.config.fieldMode === 'velocity' ? 0 : this.config.fieldMode === 'vorticity' ? 1 : 2;
+    const count = Math.max(1, Math.min(this.maxBatchSubsteps, substeps));
+
+    for (let s = 0; s < count; s++) {
+      const byteOff = s * this.paramsStride;
+      const u32 = new Uint32Array(this.paramsStaging, byteOff, 16);
+      const f32 = new Float32Array(this.paramsStaging, byteOff, 16);
+
+      u32[0] = nx;
+      u32[1] = ny;
+      u32[2] = nz;
+      u32[3] = totalCells;
+      f32[4] = this.config.uInletLattice;
+      f32[5] = this.config.nuLattice;
+      f32[6] = this.config.smagorinskyCs;
+      u32[7] = this.config.groundNoSlip ? 1 : 0;
+      u32[8] = this.stepCount + s;
+      u32[9] = axisCode;
+      u32[10] = sliceIndex;
+      u32[11] = fieldCode;
+      u32[12] = this.domainBoundaryCount;
+      u32[13] = s === count - 1 ? 1 : 0; // Write interior macroField only on final substep
+      u32[14] = 0;
+      u32[15] = 0;
+    }
+
+    this.device.queue.writeBuffer(this.paramsBuffer, 0, this.paramsStaging, 0, count * this.paramsStride);
+  }
+
   private uploadUniformParams(): void {
     if (!this.device || !this.paramsBuffer || !this.forceParamsBuffer || !this.voxel) return;
     const { nx, ny, nz, dx, dy, dz, originX, originY, originZ, boundaryCellCount } = this.voxel;
     const totalCells = nx * ny * nz;
-    const { sliceIndex, axisCode } = this.getSliceDimensions();
-    const fieldCode = this.config.fieldMode === 'velocity' ? 0 : this.config.fieldMode === 'vorticity' ? 1 : 2;
 
-    const buf = new ArrayBuffer(48);
-    const u32 = new Uint32Array(buf);
-    const f32 = new Float32Array(buf);
-
-    u32[0] = nx;
-    u32[1] = ny;
-    u32[2] = nz;
-    u32[3] = totalCells;
-    f32[4] = this.config.uInletLattice;
-    f32[5] = this.config.nuLattice;
-    f32[6] = this.config.smagorinskyCs;
-    u32[7] = this.config.groundNoSlip ? 1 : 0;
-    u32[8] = this.stepCount;
-    u32[9] = axisCode;
-    u32[10] = sliceIndex;
-    u32[11] = fieldCode;
-
-    this.device.queue.writeBuffer(this.paramsBuffer, 0, buf);
+    this.writeSubstepParamsBatch(1);
 
     const fBuf = new ArrayBuffer(48);
     const fu32 = new Uint32Array(fBuf);
@@ -531,7 +710,7 @@ export class LBMEngine {
     const bindGroup = this.device.createBindGroup({
       layout: this.initPipeline.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: { buffer: this.paramsBuffer! } },
+        { binding: 0, resource: { buffer: this.paramsBuffer!, offset: 0, size: 64 } },
         { binding: 1, resource: { buffer: this.cellFlagsBuffer! } },
         { binding: 2, resource: { buffer: this.fBufferA! } },
         { binding: 3, resource: { buffer: this.fBufferB! } },
@@ -648,72 +827,25 @@ export class LBMEngine {
       }
 
       const totalCells = this.voxel.nx * this.voxel.ny * this.voxel.nz;
+      const batchSubsteps = Math.max(1, Math.min(this.maxBatchSubsteps, substeps));
       const [cellWx, cellWy, cellWz] = calculateDispatchWorkgroups(totalCells);
+      const [domWx, domWy, domWz] = calculateDispatchWorkgroups(Math.max(1, this.domainBoundaryCount));
+      const collideWx = Math.ceil(this.voxel.nx / 8);
+      const collideWy = Math.ceil(this.voxel.ny / 4);
+      const collideWz = Math.ceil(this.voxel.nz / 2);
 
-      for (let s = 0; s < substeps; s++) {
-        this.uploadUniformParams();
+      // Upload all substep uniform slots in a single writeBuffer call
+      this.writeSubstepParamsBatch(batchSubsteps);
 
-        const srcBuf = this.pingPong === 0 ? this.fBufferA! : this.fBufferB!;
-        const dstBuf = this.pingPong === 0 ? this.fBufferB! : this.fBufferA!;
-
-        const collideBG = this.device.createBindGroup({
-          layout: this.collidePipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: this.paramsBuffer! } },
-            { binding: 1, resource: { buffer: this.cellFlagsBuffer! } },
-            { binding: 2, resource: { buffer: srcBuf } },
-            { binding: 3, resource: { buffer: dstBuf } },
-            { binding: 4, resource: { buffer: this.macroBuffer! } },
-            { binding: 5, resource: { buffer: this.boundaryMapBuffer! } },
-            { binding: 6, resource: { buffer: this.boundaryQBuffer! } },
-          ],
-        });
-
-        const boundaryBG = this.device.createBindGroup({
-          layout: this.boundaryPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: this.paramsBuffer! } },
-            { binding: 1, resource: { buffer: this.cellFlagsBuffer! } },
-            { binding: 3, resource: { buffer: dstBuf } },
-            { binding: 4, resource: { buffer: this.macroBuffer! } },
-          ],
-        });
-
-        const encoder = this.device.createCommandEncoder();
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(this.collidePipeline);
-        pass.setBindGroup(0, collideBG);
-        pass.dispatchWorkgroups(cellWx, cellWy, cellWz);
-
-        pass.setPipeline(this.boundaryPipeline);
-        pass.setBindGroup(0, boundaryBG);
-        pass.dispatchWorkgroups(cellWx, cellWy, cellWz);
-        pass.end();
-
-        this.device.queue.submit([encoder.finish()]);
-
-        this.pingPong = 1 - this.pingPong;
-        this.stepCount++;
-      }
-
-      // Dispatch Post-Process Slice Extraction, Force Reduction, and optional Phase 5 GPU passes
+      // Dispatch ALL substeps + Post-Process Slice + Workgroup Force Reduction + optional Phase 5 GPU passes
+      // in ONE CommandEncoder and ONE queue.submit() with zero per-frame core BindGroup allocations!
       const { width, height } = this.getSliceDimensions();
       const slicePixels = width * height;
       const sliceBytes = slicePixels * 4;
 
-      const postBG = this.device.createBindGroup({
-        layout: this.postProcessPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuffer! } },
-          { binding: 1, resource: { buffer: this.cellFlagsBuffer! } },
-          { binding: 4, resource: { buffer: this.macroBuffer! } },
-          { binding: 7, resource: { buffer: this.sliceRgbaBuffer! } },
-        ],
-      });
-
       const boundaryCellCount = this.voxel.boundaryCellCount;
-      const forceBytes = Math.max(32, boundaryCellCount * 32);
-      const postStepSrcBuf = this.pingPong === 0 ? this.fBufferA! : this.fBufferB!;
+      const forceWorkgroups = boundaryCellCount > 0 ? Math.ceil(boundaryCellCount / 64) : 0;
+      const forceBytes = Math.max(16, forceWorkgroups * 16);
 
       const canSurfaceGather =
         extractSurfaceGather &&
@@ -752,24 +884,30 @@ export class LBMEngine {
       }
 
       const pass = encoder.beginComputePass();
+
+      for (let s = 0; s < batchSubsteps; s++) {
+        pass.setPipeline(this.collidePipeline);
+        pass.setBindGroup(0, this.cachedCollideBG[this.pingPong][s]);
+        pass.dispatchWorkgroups(collideWx, collideWy, collideWz);
+
+        if (this.domainBoundaryCount > 0) {
+          pass.setPipeline(this.boundaryPipeline);
+          pass.setBindGroup(0, this.cachedBoundaryBG[this.pingPong][s]);
+          pass.dispatchWorkgroups(domWx, domWy, domWz);
+        }
+
+        this.pingPong = 1 - this.pingPong;
+        this.stepCount++;
+      }
+
       pass.setPipeline(this.postProcessPipeline);
-      pass.setBindGroup(0, postBG);
+      pass.setBindGroup(0, this.cachedPostBG[batchSubsteps - 1]);
       const [postWx, postWy, postWz] = calculateDispatchWorkgroups(slicePixels);
       pass.dispatchWorkgroups(postWx, postWy, postWz);
 
       if (boundaryCellCount > 0) {
-        const forceBG = this.device.createBindGroup({
-          layout: this.forcesPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: this.forceParamsBuffer! } },
-            { binding: 1, resource: { buffer: postStepSrcBuf } },
-            { binding: 2, resource: { buffer: this.boundaryIndicesBuffer! } },
-            { binding: 3, resource: { buffer: this.boundaryQBuffer! } },
-            { binding: 4, resource: { buffer: this.forceMomentsBuffer! } },
-          ],
-        });
         pass.setPipeline(this.forcesPipeline);
-        pass.setBindGroup(0, forceBG);
+        pass.setBindGroup(0, this.cachedForceBG[this.pingPong]!);
         const [forceWx, forceWy, forceWz] = calculateDispatchWorkgroups(boundaryCellCount);
         pass.dispatchWorkgroups(forceWx, forceWy, forceWz);
       }
@@ -955,14 +1093,14 @@ export class LBMEngine {
       let fzLat = 0;
       let mzLat = 0;
 
-      if (boundaryCellCount > 0 && this.forceReadbackBuffer) {
+      if (forceWorkgroups > 0 && this.forceReadbackBuffer) {
         const mappedForce = new Float32Array(this.forceReadbackBuffer.getMappedRange(0, forceBytes));
-        for (let b = 0; b < boundaryCellCount; b++) {
-          const base = b * 8;
+        for (let w = 0; w < forceWorkgroups; w++) {
+          const base = w * 4;
           fxLat += mappedForce[base];
           fyLat += mappedForce[base + 1];
           fzLat += mappedForce[base + 2];
-          mzLat += mappedForce[base + 6];
+          mzLat += mappedForce[base + 3];
         }
         this.forceReadbackBuffer.unmap();
       }
@@ -1030,6 +1168,13 @@ export class LBMEngine {
     this.paramsBuffer?.destroy();
     this.forceParamsBuffer?.destroy();
     this.cellFlagsBuffer?.destroy();
+    this.domainBoundaryIndicesBuffer?.destroy();
+    this.domainBoundaryIndicesBuffer = null;
+    this.domainBoundaryCount = 0;
+    this.cachedCollideBG = [[], []];
+    this.cachedBoundaryBG = [[], []];
+    this.cachedPostBG = [];
+    this.cachedForceBG = [null, null];
     this.fBufferA?.destroy();
     this.fBufferB?.destroy();
     this.macroBuffer?.destroy();

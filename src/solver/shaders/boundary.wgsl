@@ -1,5 +1,5 @@
 // Phase 3: Domain Boundaries (Inlet, Non-Reflecting Outlet, Slip/Ground Walls)
-// + Bouzidi / Yu-Mei Interpolated Curved-Wall Bounce-Back on STL Boundary Cells
+// Dispatched ONLY over the compact outer tunnel boundary face indices (14x-32x fewer threads than full grid).
 
 struct SolverParams {
   nx: u32,
@@ -14,23 +14,26 @@ struct SolverParams {
   sliceAxis: u32,
   sliceIndex: u32,
   fieldMode: u32,
+  domainBoundaryCount: u32,
+  writeInteriorMacro: u32,
+  _pad0: u32,
+  _pad1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: SolverParams;
 @group(0) @binding(1) var<storage, read> cellFlags: array<u32>;
-@group(0) @binding(2) var<storage, read> fSrc: array<f32>;
+@group(0) @binding(2) var<storage, read> domainBoundaryIndices: array<u32>;
 @group(0) @binding(3) var<storage, read_write> fDst: array<f32>;
 @group(0) @binding(4) var<storage, read_write> macroField: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read> boundaryIndexMap: array<i32>;
-@group(0) @binding(6) var<storage, read> boundaryQValues: array<f32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = getGlobal1DIndex(gid);
-  if (idx >= params.totalCells) {
+  let bSlot = getGlobal1DIndex(gid);
+  if (bSlot >= params.domainBoundaryCount) {
     return;
   }
 
+  let idx = domainBoundaryIndices[bSlot];
   let nx = params.nx;
   let ny = params.ny;
   let nz = params.nz;
@@ -44,10 +47,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (flag == 1u) {
     return;
   }
-
-  // Note: Bouzidi Interpolated Curved-Wall Bounce-Back on STL Boundary Cells (flag == 2)
-  // is applied during the pull-stream step in collideStream.wgsl so that macroscopic
-  // stagnation/suction pressure and wall velocities are exact prior to collision.
 
   // 1. Wind Tunnel Non-Reflecting Velocity Inlet at ix == 0
   if (ix == 0) {
@@ -69,7 +68,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  // 3. Non-Reflecting Convective / Extrapolation Outlet at ix == nx - 1
+  // 2. Non-Reflecting Convective / Extrapolation Outlet at ix == nx - 1
   if (ix == i32(nx) - 1) {
     let prevIdx = idx - 1u;
     let mPrev = macroField[prevIdx];
@@ -84,7 +83,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  // 4. Bottom Floor (iy == 0): Either No-Slip Ground Floor or Free-Slip Tunnel Wall
+  // 3. Bottom Floor (iy == 0): Either No-Slip Ground Floor or Free-Slip Tunnel Wall
   if (iy == 0) {
     let m = macroField[idx];
     if (params.groundNoSlip == 1u) {
@@ -100,7 +99,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  // 5. Top Ceiling (iy == ny - 1) and Side Walls (iz == 0, iz == nz - 1): Free-Slip Specular Walls
+  // 4. Top Ceiling (iy == ny - 1) and Side Walls (iz == 0, iz == nz - 1): Free-Slip Specular Walls
   if (iy == i32(ny) - 1) {
     let m = macroField[idx];
     for (var d = 0u; d < 19u; d = d + 1u) {
