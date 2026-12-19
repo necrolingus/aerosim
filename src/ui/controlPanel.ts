@@ -255,7 +255,6 @@ export class ControlPanelUI {
       <div class="panel-section">
         <div class="section-header">
           <span class="section-title">5. LIVE WEBGPU FLOW SLICE (D3Q19 + LES)</span>
-          <span class="badge-accent">PHASE 3</span>
         </div>
 
         <div class="input-grid-3 mb-md">
@@ -287,7 +286,6 @@ export class ControlPanelUI {
       <div class="panel-section">
         <div class="section-header">
           <span class="section-title">6. SUB-GRID VOXEL & Q-DISTANCE INSPECTOR</span>
-          <span class="badge-accent">PHASE 2</span>
         </div>
         <div class="input-grid-3 mb-lg">
           <button type="button" class="gizmo-btn ${this.state.voxelVizMode === 'slice_2d' ? 'active' : ''}" data-voxviz="slice_2d">2D q-Slice</button>
@@ -306,7 +304,6 @@ export class ControlPanelUI {
       <div class="panel-section">
         <div class="section-header">
           <span class="section-title">7. 3D AERODYNAMIC VISUALIZATIONS</span>
-          <span class="badge-accent">PHASE 5</span>
         </div>
 
         <div class="control-row">
@@ -365,7 +362,6 @@ export class ControlPanelUI {
       <div class="panel-section">
         <div class="section-header">
           <span class="section-title">8. DOMAIN WORKFLOWS & DATA EXPORT</span>
-          <span class="badge-accent">PHASE 6</span>
         </div>
 
         <div class="control-row">

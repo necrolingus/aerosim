@@ -107,7 +107,8 @@ npm run preview
 +--------------------------+----------------------------+-------------------------------+
 ```
 
-- **Client-Side WebGPU Compute Pipeline:** Up to **600+ Million Lattice Updates Per Second (MLUPS)** on desktop GPUs, running collision, streaming, boundary reflection, and force integration in parallel WGSL compute shaders.
+- **Client-Side WebGPU Compute Pipeline:** **600–1,000+ Million Lattice Updates Per Second (MLUPS)** on desktop/laptop GPUs, executing batched collision, streaming, outer-face boundary reflection, GPU workgroup force reduction, sparse surface gather, and Q-criterion vortex extraction in parallel WGSL compute shaders.
+- **Non-Blocking Web Worker Geometry Pipeline:** Heavy STL parsing, BVH construction, 3D sub-grid voxelization, and frontal-area silhouette rasterization run off the main thread in a dedicated Web Worker so even high-polygon STLs keep the viewport and camera responsive.
 - **Sub-Grid Curved-Wall Engine (Bouzidi Interpolation):** Eliminates blocky "staircase" pixelation on 3D meshes by calculating exact fractional distance `q in (0, 1]` along all 18 discrete velocity links.
 - **Pure Momentum Exchange (Zero Calibration Fudges):** Aerodynamic drag (`Cd`) and lift (`Cl`) coefficients derive strictly from first-principles momentum exchange and Maskell blockage correction—no arbitrary shape factors or fake skin drag add-ons.
 - **3D Coherent Vortex Core Extraction (Hunt Q-Criterion):** Isolates swirling vortex tubes from pure shear layers and dynamically orients instanced filament meshes in real time.
@@ -422,7 +423,7 @@ Why does a 3D model look microscopic when first imported from Cura, PrusaSlicer,
 4. **The Scale Comparison:**
    - Inside an industrial $6.0\text{ m} \times 2.8\text{ m} \times 2.4\text{ m}$ test section, a $0.156\text{ m}$ (6-inch) tabletop figurine takes up **less than 2.5%** of the tunnel length!
 5. **How to Resize Your Model:**
-   - In **Panel 2 ("Transform & Orientation")**, adjust the **Uniform Scale Multiplier** slider (e.g., set to $8\times - 12\times$ to bring the model up to real-world animal / vehicle scale $\sim 1.5\text{ m}$).
+   - In **Panel 2 ("Transform & Orientation")**, adjust the **Uniform Scale Multiplier** slider (`0.1×`–`3.0×`) or numeric input (`0.05×`–`10.0×`, e.g., set to `8`–`10` to bring a small print up to real-world specimen scale $\sim 1.5\text{ m}$).
    - Or press **R** on your keyboard to activate the 3D Scale Gizmo handles in the viewport and drag to resize interactively. The HUD automatically recalculates frontal area ($A_{\text{ref}}$) and blockage ratio in real time.
 
 ---
@@ -573,62 +574,101 @@ Because the solver has 2nd-order spatial accuracy (`O(h^2)`), refining the mesh 
 +------------------------------------+-----------------------------------------------+
 ```
 
-### Panel 1: Test Specimen / STL Stage
-- **Upload Custom STL Mesh Button:** Drag-and-drop or upload any 3D model in binary or ASCII STL format. Automatically verifies watertight manifolds and auto-detects millimeter vs. meter scaling (models $> 50$ units are converted by $0.001\times$ from mm to SI meters).
-- **Preset Specimen Buttons:** One-click loading of standard test models:
-  - *Calibration Sphere (Ø 1.0m)*
-  - *Calibration Cube (1.0m³)*
-  - *Cross-Flow Cylinder (Ø 0.6m x 1.2m)*
-  - *Ogive Rocket Nose Cone (Ø 0.5m, L 1.4m)*
-  - *Gable-Roof Backyard Shed (1.2m x 1.0m x 0.9m)*
+### Panel 1: Test Specimen / STL (`STAGE`)
+- **Upload Custom STL Mesh (Primary Orange Button):** Click to browse and upload any 3D model in binary or ASCII `.stl` format. Runs off the main thread in a Web Worker, automatically verifies watertight manifolds (for meshes up to 100,000 triangles), centers the geometry, and auto-scales millimeter exports (`maxDim > 50` scales by `0.001×` from mm to meters; `10 < maxDim ≤ 50` normalizes to `1.0 m`).
+- **Preset Specimen Buttons (5 built-in calibration & domain models):** One-click loading of standard test meshes (each also displays its description and reference `Cd` below the grid):
+  - *Calibration Sphere (Ø 1.0m)* — Freestream (`A_ref ≈ 0.7854 m²`, theoretical subcritical `Cd ≈ 0.47`).
+  - *Calibration Cube (1.0m³)* — Freestream (`A_ref = 1.000 m²` at 0°, theoretical `Cd ≈ 1.05`).
+  - *Cross-Flow Cylinder (Ø 0.6m × 1.2m)* — Freestream (Karman vortex street shedding, `St ≈ 0.20`, `Cd ≈ 1.17`).
+  - *Ogive Rocket Nose Cone (Ø 0.5m, L 1.4m)* — Freestream (streamlined nose cone pointing into `+X` wind).
+  - *Gable-Roof Backyard Shed (1.2m × 1.0m × 0.9m)* — Automatically enables Ground-Mounted Boundary Floor for roof uplift and leeward wake inspection.
 
 ### Panel 2: Transform & Orientation
-- **Gizmo Buttons (Move [W], Rotate [E], Scale [R]):** Toggles 3D handles in the viewport.
-- **Roll X, Yaw Y, Pitch Z Inputs:** Rotates the model in 5-degree increments to test angle of attack (AoA) or side-slip yaw.
-- **Uniform Scale Multiplier Slider:** Dynamically resizes the model (0.1x to 20x) while recalculating frontal silhouette area (`A_ref`) and blockage ratio. Use this slider to scale small desktop 3D prints (e.g. 15 cm figurines) up to wind tunnel specimen size (~1.5 m).
-- **Reset Pose & Reset Camera Buttons:** Re-aligns orientation to neutral (0°) and re-centers the perspective camera.
+- **Gizmo Mode Buttons (`Move` [`W`], `Rotate` [`E`], `Scale` [`R`]):** Switches the active 3D interactive transform gizmo attached to the specimen in the viewport. Dragging updates the 3D pose smoothly at 60 FPS and re-voxelizes on release.
+- **Roll X (°), Yaw Y (°), Pitch Z (°) Inputs:** Numeric angle inputs (step `5°`, accepts any degree value) to set roll, side-slip yaw, or angle of attack (AoA) pitch.
+- **Uniform Scale Multiplier Slider & Numeric Input:**
+  - *Slider:* `0.1×` to `3.0×` (step `0.05×`) for smooth interactive scaling.
+  - *Numeric Input:* `0.05×` to `10.0×` (step `0.05×`) for scaling small desktop 3D prints (e.g., 15 cm figurines) up to wind-tunnel specimen size. Dynamically recalculates frontal silhouette area (`A_ref`), surface area, volume, and blockage ratio.
+- **Reset Pose (0°) Button:** Resets model position to `(0, 0, 0)`, rotation to `(0°, 0°, 0°)`, and scale to `1.0×`.
+- **Reset Camera Button:** Resets the 3D viewport perspective camera and orbit target to the default studio angle.
 
 ### Panel 3: Wind & Fluid Conditions
-- **Freestream Wind Speed Slider (U_inf):** Adjusts wind speed from `1.0 m/s` (3.6 km/h) up to `120.0 m/s` (432 km/h). Readouts update simultaneously in m/s, km/h, and mph.
-- **Working Fluid Medium Dropdown:**
-  - *Air (Sea Level, 20°C):* Standard density `1.204 kg/m³`.
-  - *Air (3000m Altitude, -5°C):* Lower density `0.909 kg/m³`.
-  - *Water (20°C):* High density `998.2 kg/m³` for hydrodynamic testing.
-- **Ground-Mounted Boundary Floor Checkbox:** Toggles between open freestream flow and ground-mounted atmospheric flow with a logarithmic Atmospheric Boundary Layer (ABL) velocity profile.
+- **Freestream Wind Speed (`U∞`) Slider:** Adjusts incoming wind speed from `1.0 m/s` (`3.6 km/h`) to `120.0 m/s` (`432 km/h`) in `0.5 m/s` increments (default `25.0 m/s`), updating live readouts in `m/s`, `km/h`, and `mph` along with Reynolds number `Re` and physical forces.
+- **Working Fluid Medium Dropdown:** Selects fluid density (`ρ`), kinematic viscosity (`ν`), and speed of sound:
+  - *Air (Sea Level, 20°C):* `ρ = 1.204 kg/m³`, `ν = 1.516×10⁻⁵ m²/s`.
+  - *Air (3000m Altitude, -5°C):* `ρ = 0.909 kg/m³`, `ν = 1.86×10⁻⁵ m²/s`.
+  - *Water (20°C):* `ρ = 998.2 kg/m³`, `ν = 1.004×10⁻⁶ m²/s` (hydrodynamic testing).
+- **Ground-Mounted Boundary Floor Checkbox:** Toggles between open freestream slip walls and a solid no-slip ground plate with a power-law Atmospheric Boundary Layer (ABL) inflow velocity profile. When enabled, the specimen is automatically seated flush onto the tunnel floor.
 
-### Panel 4: Test Section Enclosure
-- **Length (X), Width (Z), Height (Y) Inputs:** Adjusts the physical dimensions of the wind tunnel enclosure in meters (default: **6.0 m Length × 2.8 m Width × 2.4 m Height**, cross-sectional area $6.72\text{ m}^2$).
-- **Interactive (60 FPS) Button:** Sets resolution (~1M cells) to guarantee locked 60 FPS performance on all hardware.
-- **High-Precision Lock Button:** Increases grid resolution by 2.5x (~10M cells) using safe 2D compute workgroup dispatching for fine wake details.
+### Panel 4: Test Section Enclosure (m)
+- **Length (X) Input:** Streamwise tunnel length in meters (`2` to `20 m`, step `0.5 m`, default `6.0 m`).
+- **Width (Z) Input:** Spanwise tunnel width in meters (`1` to `10 m`, step `0.2 m`, default `2.8 m`).
+- **Height (Y) Input:** Vertical floor-to-ceiling height in meters (`1` to `10 m`, step `0.2 m`, default `2.4 m`). Changing any dimension rebuilds the 3D enclosure and recalculates safe cubic lattice resolutions.
+- **Target Solver Resolution Mode Buttons:**
+  - *Interactive (60 FPS):* Allocates a responsive grid (~0.7M–1.0M cubic cells) tuned for locked real-time interaction.
+  - *High-Precision Lock:* Reallocates the lattice up to hardware buffer limits (~8M–10.9M cubic cells) for fine boundary-layer and wake resolution.
 
-### Panel 5: Live Flow Slice (D3Q19 + LES)
-- **Field Mode Buttons (Vorticity, Velocity, Pressure Cp):** Selects which physical variable to render on the movable 2D cross-section plane.
-- **Slice Orientation (XY, XZ, YZ):** Sets whether the cut plane is vertical, horizontal, or across the wake.
-- **Cross-Section Plane Offset Slider:** Slides the slice plane through the model from 5% to 95% of tunnel span.
-- **Pause / Resume Flow & Reset Wind Buttons:** Freezes flow to examine an unsteady transient, or flushes the wake to restart from uniform inflow.
+### Panel 5: Live WebGPU Flow Slice (D3Q19 + LES)
+- **Field Mode Buttons:** Chooses which physical quantity is mapped onto the 2D cut plane (Blue → Cyan → Green → Orange → Red):
+  - *Vorticity:* Curl magnitude `|∇ × u|` highlighting shear layers and shedding vortex cores (low-vorticity freestream fades translucent).
+  - *Velocity:* Normalized flow speed `|u| / U∞` showing recirculation pockets (blue), freestream (green), and accelerated jets (orange/red).
+  - *Pressure Cp:* Local pressure coefficient `Cp` showing windward stagnation (red) and wake suction (blue).
+- **Slice Orientation Buttons:** Selects the cross-section plane normal:
+  - *XY (Z-Slice):* Vertical longitudinal slice along the wind axis.
+  - *XZ (Y-Slice):* Horizontal top-down slice.
+  - *YZ (X-Slice):* Transverse cross-wake slice perpendicular to the wind.
+- **Cross-Section Plane Offset Slider:** Moves the active cut plane smoothly from `5%` to `95%` (step `1%`, default `50%` midplane) along the chosen axis.
+- **Pause Flow / Resume Flow Button:** Freezes or resumes the WebGPU LBM simulation so you can orbit and inspect an unsteady vortex snapshot.
+- **Reset Wind Button:** Resets the fluid domain back to step `0` uniform equilibrium inflow and clears the force convergence window.
 
-### Panel 6: Sub-Grid Voxel Inspector
-- **2D q-Slice:** Displays discrete lattice voxels colored by sub-grid fractional wall distance `q in (0, 1]`.
-- **3D q-Shell:** Renders a 3D boundary shell of intersected cells where Bouzidi curved reflections occur.
-- **Hidden:** Hides debugging voxels for clean visualization.
+### Panel 6: Sub-Grid Voxel & Q-Distance Inspector
+- **2D q-Slice Button:** Displays a 2D XY voxel cross-section at the chosen Z position showing fluid cells (dark grid), solid interior cells (cyan-blue), and curved-wall boundary cells colored by exact sub-grid wall distance `q ∈ (0, 1]` (red near-wall grazing → amber `q = 0.5` → emerald/cyan `q → 1`).
+- **3D q-Shell Button:** Renders all 3D boundary-interface voxels as an instanced shell colored by minimum `q` distance and makes the STL mesh translucent (`28%` opacity) so the voxel boundary layer stands out.
+- **Hidden Button:** Hides voxel debug overlays and restores solid mesh shading.
+- **Spanwise Z-Slice Position Slider:** Moves the `2D q-Slice` plane across the tunnel width from `5%` to `95%` (step `1%`, default `50%` midplane) with a live `z` coordinate readout in meters.
 
-### Panel 7: 3D Aerodynamic Visualizations & Diagnostics
-- **Surface Heatmap (Off, Pressure Cp, Surface Drag):** Projects live CFD colors onto the model surface. Red indicates stagnation pressure; blue indicates wake suction.
-- **3D Vortex Cores (Q-Criterion) Toggle & Threshold Slider:** Displays 3D coherent vortex core tubes extracted via Q-criterion.
-- **3D Smoke Rake & Streamlines Toggle & Rake Sliders:** Injects physical smoke lines from an upstream rake wand. Use the Height (Y) and Lateral (Z) sliders to aim smoke directly over roof edges or wings.
-- **Interactive 3D Point Probe Tool:** Activates a 3D raycaster. Moving your mouse over the model or air displays a floating readout of velocity vector, speed (m/s & mph), gauge pressure (Pa), and `Cp`.
+### Panel 7: 3D Aerodynamic Visualizations
+- **Surface Heatmap (CFD Palette) Buttons:**
+  - *Off:* Restores standard metallic/studio CAD shading on the specimen.
+  - *Pressure (Cp):* Maps local surface pressure coefficient directly onto the 3D mesh via sparse GPU gather (red = stagnation `Cp ≈ +1.0`, green = ambient `Cp ≈ 0`, blue = suction `Cp < 0`).
+  - *Surface Drag:* Colors the mesh by local forward velocity deficit (`1 - u_x / U∞`), highlighting regions that extract streamwise momentum from the flow.
+- **3D Vortex Cores (Q-Criterion):**
+  - *Show Vortex Cores / Hide Vortex Cores Button:* Toggles GPU-computed Hunt Q-criterion (`Q > 0`) 3D vortex filament tubes aligned with the local vorticity vector and colored by vorticity intensity.
+  - *Threshold Q / Qmax Slider:* Adjusts the isosurface cutoff from `5%` to `80%` of peak `Q` (step `5%`, default `20%`). Higher values isolate only the strongest coherent vortex cores; lower values reveal weaker secondary eddies.
+- **3D Smoke Rake & Streamlines:**
+  - *Inject Smoke Streamlines / Stop Smoke Rake Button:* Toggles a 3D upstream smoke wand emitting 32 color-coded 2nd-order Runge-Kutta (RK2) streamlines (4×8 nozzle grid) with animated glowing smoke particles.
+  - *Rake Height (Y) Slider:* Moves the smoke rake vertically (`-0.8` to `+0.8`, step `0.05`).
+  - *Rake Lateral (Z) Slider:* Moves the smoke rake laterally across the tunnel width (`-0.8` to `+0.8`, step `0.05`).
+- **Interactive 3D Point Probe Tool:**
+  - *Activate 3D Point Probe / Deactivate Point Probe Button:* Enables BVH-accelerated 3D cursor probing. Hovering over the model surface, active flow slice, or tunnel midplane places a 3D reticle and floating telemetry tooltip displaying world coordinates `(m)`, lattice cell `[X, Y, Z]`, flow speed (`m/s` & `mph`), 3D velocity vector, gauge pressure `Δp (Pa)`, `Cp`, and `SOLID SURFACE` / `FLUID DOMAIN` status.
 
 ### Panel 8: Domain Workflows & Data Export
-- **Workflow Persona Mode:**
-  - *Freestream Mode (Rockets / Drones):* Uniform freestream inlet, 4-wall slip boundaries, and rocket stability tracking.
-  - *Ground ABL Mode (Sheds / Tiny Homes / Cars):* No-slip floor boundary, atmospheric boundary layer velocity profile `u(y)`, and building roof uplift load analysis.
-- **Rocket Static Stability & Center of Pressure (Xcp):** Interactive 3D visual markers rendering a cyan targeting ring at `Xcp`, an amber sphere at `Xcg`, and a dashed line displaying the static margin in calibers of stability (`(Xcp - Xcg) / D_ref`).
-- **Building Roof Suction & Severe Storm Wind Loads:** Projects measured roof suction to standard storm conditions (Fresh Gale 68 km/h to Category 1 Hurricane 125 km/h) using quadratic scaling `F_uplift ∝ U^2`, reporting forces in Newtons (N), kilogram-force (kgf), and pounds-force (lbf).
-- **A/B Specimen Comparison:** Freeze Run A baseline forces and compare candidate shapes or orientations live with side-by-side delta badges (`Delta Cd`, percentage drag reduction, `Delta Lift`).
-- **Data & Report Export:**
-  - *Export CSV:* Standard RFC 4180 time-series history table of aerodynamic forces and coefficients over all simulation steps.
-  - *Export JSON:* Complete machine-readable simulation run report including model mesh topology, fluid properties, tunnel dimensions, and convergence histories.
-  - *Snapshot Viewport (PNG):* Captures the 3D WebGPU canvas composited with an engineering telemetry stamp banner ready for reports and presentations.
+- **Workflow Persona Mode Buttons:**
+  - *Freestream (Rockets):* Switches to freestream mode (turns off Ground-Mounted Boundary Floor) and displays the **Rocket Static Stability** panel.
+  - *Ground ABL (Sheds):* Switches to ground atmospheric mode (enables Ground-Mounted Boundary Floor) and displays the **Building Roof Suction & Storm Loads** panel.
+- **Rocket Static Stability Card (Freestream Mode):**
+  - *Show 3D Xcp & Xcg Markers Checkbox:* Renders an amber sphere at `Xcg`, a cyan targeting ring at `Xcp`, and a dashed connecting line in the 3D viewport.
+  - *Center of Gravity (Xcg) Slider:* Shifts the assumed center of gravity offset along the streamwise X axis (`-1.50 m` to `+1.50 m`, step `0.05 m`, default `0.00 m`) to compute live Center of Pressure (`Xcp`), Static Margin in calibers `(Xcp - Xcg) / L_ref`, and a `✓ Stable` / `⚠ Unstable` badge.
+- **Building Roof Suction & Storm Loads Card (Ground ABL Mode):**
+  - Displays a live storm-load table projecting the measured lift/suction force quadratically (`F ∝ U²`) across severe wind categories (wind speed in `km/h`, projected roof uplift in `N` and `kgf`).
+- **A/B Specimen Delta Card:**
+  - *CAPTURE RUN A Button:* Freezes the current specimen's converged `Cd`, `Cl`, and forces as Baseline Run A.
+  - *CLEAR Button:* Clears the saved Run A baseline.
+  - While active, modifying the shape, orientation, scale, or uploading a new STL displays live `ΔCd`, `%` drag change, and `ΔLift (N)` badges comparing Run B against Run A.
+- **Telemetry & Report Export Buttons:**
+  - *EXPORT CSV:* Downloads an RFC 4180 time-series CSV of aerodynamic coefficients, forces (`N`, `lbf`, `kgf`), and `Xcp` across the rolling simulation history.
+  - *EXPORT JSON:* Downloads a complete machine-readable simulation report (specimen stats, fluid/tunnel settings, converged metrics, and time-series history).
+  - *CAPTURE VIEWPORT (PNG):* Captures the live 3D canvas composited with an engineering telemetry stamp card (specimen name, mode, wind speed, `Re`, `Cd`, `Cl`, drag & lift forces, timestamp).
+
+### Viewport HUD, Convergence Widget & Keyboard Shortcuts
+- **Top-Left Aerodynamic Forces HUD:** Displays live time-averaged `Cd ± std` with convergence status, `Cl` and pitching moment `Cm`, physical drag (`N`, `lbf`, `kgf`) and lift/roof uplift (`N`, `lbf`), Reynolds number `Re`, dynamic pressure `q (Pa)`, frontal area `A_ref (m²)`, active flow mode (`FREESTREAM` / `GROUND ABL`), and `BLOCKAGE %` (automatically flagging Maskell correction above `10%`).
+- **Top-Left Mesh Topology & WebGPU Allocation HUD:** Displays watertightness badge (`MANIFOLD WATERTIGHT` or open-edge count), active specimen name, triangle count & volume, active WebGPU GPU adapter, allocated lattice grid dimensions & estimated VRAM, solid/boundary cell counts & worker voxelization time (`ms`), and live step count & `MLUPS` throughput.
+- **Bottom-Right `Cd / Cl` Convergence & Benchmark Suite Widget:** Live rolling plot of `Cd` (orange) and `Cl` (teal), convergence badge (`ACCUMULATING` / `CONVERGING` / `STABLE`), and **RUN VALIDATION SUITE** button to run the 4-specimen empirical CPU physics benchmark suite inside the browser with a progress bar and PASS/WARN results drawer.
+- **3D Stage Controls & Visual Guides:**
+  - *Mouse:* Left-drag to orbit, right-drag to pan, scroll wheel to zoom.
+  - *Keyboard Shortcuts:* `W` (Move gizmo), `E` (Rotate gizmo), `R` (Scale gizmo).
+  - *Outlet Silhouette:* Semi-transparent orange silhouette on the downstream `+X` outlet wall visualizing the exact projected frontal area `A_ref`.
+  - *GitHub Button (Top-Right):* Opens the AeroSim repository in a new tab.
 
 ---
 
@@ -726,16 +766,18 @@ aerosim/
 │   │   ├── eventBus.ts           # Decoupled reactive event pub/sub bus
 │   │   └── gpuContext.ts         # WebGPU adapter probe & safe resolution calculator
 │   ├── geometry/
-│   │   ├── bvh.ts                # Flat-array BVH ray-triangle distance engine
-│   │   ├── frontalArea.ts        # Exact 2D silhouette area (A_ref) projection
+│   │   ├── bvh.ts                # Flat-array BVH ray-triangle & picking engine
+│   │   ├── frontalArea.ts        # Exact 2D silhouette area (A_ref) & mask projection
+│   │   ├── geometryWorker.ts     # Web Worker for off-thread STL parse, BVH & voxelizer
+│   │   ├── geometryWorkerClient.ts # Typed async worker client with job coalescing
 │   │   ├── presets.ts            # Built-in geometric specimens (Sphere, Cube, etc.)
-│   │   ├── stlLoader.ts          # Watertight ASCII/Binary STL parser
+│   │   ├── stlLoader.ts          # Watertight ASCII/Binary STL parser & invariants
 │   │   └── voxelizer.ts          # 18-direction sub-grid curved wall voxelizer
 │   ├── render/
-│   │   ├── pointProbe.ts         # 3D raycasting point probe tool
+│   │   ├── pointProbe.ts         # BVH-accelerated 3D raycasting point probe tool
 │   │   ├── slicePlane.ts         # Real-time 2D movable CFD cut-plane renderer
 │   │   ├── streamlines.ts        # 3D RK2 smoke rake & particle advection
-│   │   ├── surfaceHeatmap.ts     # Vertex-projected Cp & drag colormap renderer
+│   │   ├── surfaceHeatmap.ts     # Sparse GPU-gathered Cp & drag colormap renderer
 │   │   ├── viewport.ts           # Three.js 3D wind tunnel stage & gizmo controls
 │   │   ├── vortexIso.ts          # Hunt Q-Criterion 3D vortex tube instanced mesh
 │   │   └── voxelDebugView.ts     # Voxel inspection shell and slice visualizer
@@ -745,8 +787,8 @@ aerosim/
 │   │   ├── forceIntegrator.ts    # Galilean-invariant momentum exchange integration
 │   │   ├── lbmConstants.ts       # Canonical D3Q19 lattice constants & conversions
 │   │   ├── lbmCpuReference.ts    # Deterministic CPU ground truth reference solver
-│   │   ├── lbmEngine.ts          # WebGPU pipeline manager & buffer orchestrator
-│   │   └── shaders/              # WGSL compute shaders (init, collideStream, etc.)
+│   │   ├── lbmEngine.ts          # Batched WebGPU pipeline & buffer orchestrator
+│   │   └── shaders/              # WGSL shaders (init, collideStream, boundary, forces, postProcess, vortexQ, surfaceGather)
 │   ├── ui/
 │   │   ├── controlPanel.ts       # Sidebar UI controls (Sections 2–8)
 │   │   ├── convergenceChart.ts   # Live Cd/Cl rolling history canvas chart
